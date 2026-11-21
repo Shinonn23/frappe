@@ -444,13 +444,11 @@ frappe.ui.form.Layout = class Layout {
 	}
 
 	set_tab_as_active() {
-		// For child tables (grid row forms), always activate first visible tab
+		// Keep the user's tab selected when refreshing an expanded grid row.
 		if (this.is_child_table) {
-			if (this.tabs.length) {
-				let first_visible_tab = this.tabs.find((tab) => !tab.is_hidden());
-				if (first_visible_tab && !first_visible_tab.is_active()) {
-					first_visible_tab.set_active();
-				}
+			const visible_tabs = this.tabs.filter((tab) => !tab.is_hidden());
+			if (!visible_tabs.some((tab) => tab.is_active())) {
+				visible_tabs[0]?.set_active();
 			}
 			return;
 		}
