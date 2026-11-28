@@ -112,10 +112,14 @@ def process_workflow_actions(doc, state):
 	roles = {t.allowed for t in next_possible_transitions}
 	create_workflow_actions_for_roles(roles, doc)
 
-	if send_email_alert(workflow) and frappe.db.get_value(
-		"Workflow Document State",
-		filters={"parent": workflow, "state": get_doc_workflow_state(doc)},
-		fieldname="send_email",
+	if (
+		send_email_alert(workflow)
+		and frappe.db.get_value(
+			"Workflow Document State",
+			filters={"parent": workflow, "state": get_doc_workflow_state(doc)},
+			fieldname="send_email",
+		)
+		and workflow_action_email_allowed(doc)
 	):
 		enqueue(
 			send_workflow_action_email,
@@ -390,7 +394,14 @@ def create_workflow_actions_for_roles(roles, doc):
 	workflow_action.insert(ignore_permissions=True)
 
 
+def workflow_action_email_allowed(doc):
+	"""Whether the native notification channel can send mail for this document."""
+	return all(frappe.get_attr(hook)(doc) for hook in frappe.get_hooks("workflow_action_email_guards"))
+
+
 def send_workflow_action_email(doc, transitions):
+	if not workflow_action_email_allowed(doc):
+		return
 	users_data = get_users_next_action_data(transitions, doc)
 	common_args = get_common_email_args(doc)
 	message = common_args.pop("message", None)

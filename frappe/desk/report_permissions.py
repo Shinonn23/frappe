@@ -142,7 +142,12 @@ class ReportFieldPermissions:
 			filtered = {key: value if key == "doc" else deepcopy(value) for key, value in filtered.items()}
 		for method in methods:
 			filtered = frappe.call(
-				method, report_name=self.report.name, result=filtered, user=self.user, filters=filters
+				method,
+				report_name=self.report.name,
+				requested_report_name=self.report.get("custom_report") or self.report.name,
+				result=filtered,
+				user=self.user,
+				filters=filters,
 			)
 		return filtered
 

@@ -1,6 +1,7 @@
 # Copyright (c) 2022, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
 
+from contextlib import contextmanager
 from email.utils import formataddr
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,38 @@ from frappe.query_builder.functions import Concat_ws
 
 if TYPE_CHECKING:
 	from frappe.core.doctype.user.user import User
+
+
+_MISSING = object()
+
+
+@contextmanager
+def as_user(user: str):
+	"""Run server-side work as another user while preserving the caller's request and permission context."""
+	attributes = (
+		"session",
+		"cache",
+		"form_dict",
+		"jenv_restricted",
+		"jenv_unrestricted",
+		"role_permissions",
+		"new_doc_templates",
+		"user_perms",
+	)
+	previous = {key: getattr(frappe.local, key, _MISSING) for key in attributes}
+	session_values = dict(frappe.local.session)
+	try:
+		frappe.set_user(user)
+		yield
+	finally:
+		previous["session"].clear()
+		previous["session"].update(session_values)
+		for key, value in previous.items():
+			if value is _MISSING:
+				if hasattr(frappe.local, key):
+					delattr(frappe.local, key)
+			else:
+				setattr(frappe.local, key, value)
 
 
 class UserPermissions:
@@ -155,7 +188,9 @@ class UserPermissions:
 			if p.get("cancel"):
 				self.can_cancel.append(dt)
 
-			if p.get("delete"):
+			if p.get("delete") or (
+				self.name == "Administrator" and not dtp.get("issingle") and not dtp.get("istable")
+			):
 				self.can_delete.append(dt)
 
 			if p.get("read") or p.get("write") or p.get("create"):

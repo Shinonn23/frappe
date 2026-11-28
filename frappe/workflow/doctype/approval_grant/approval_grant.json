@@ -118,14 +118,14 @@
    "fieldname": "scope_kind",
    "fieldtype": "Select",
    "label": "Scope Kind",
-   "options": "All\nCompany\nDepartment\nWarehouse\nItem Group\nProduct Group\nCustomer Group\nPrice List\nEmployee",
+   "options": "All",
    "read_only": 1
   },
   {
    "fieldname": "scope_source",
    "fieldtype": "Select",
    "label": "Scope Source",
-   "options": "All\nFixed values\nMy Department\nMy Company\nWarehouses of my Department\nWarehouses with no Department\nMy Team",
+   "options": "All\nFixed values",
    "read_only": 1
   },
   {
@@ -172,24 +172,6 @@
  "permissions": [
   {
    "role": "System Manager",
-   "read": 1,
-   "report": 1,
-   "export": 1
-  },
-  {
-   "role": "IT Access Administrator",
-   "read": 1,
-   "report": 1,
-   "export": 1
-  },
-  {
-   "role": "Managing Director",
-   "read": 1,
-   "report": 1,
-   "export": 1
-  },
-  {
-   "role": "Chief Executive Officer",
    "read": 1,
    "report": 1,
    "export": 1

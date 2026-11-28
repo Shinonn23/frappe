@@ -48,9 +48,9 @@
    "fieldname": "scope_source",
    "fieldtype": "Select",
    "label": "Scope Source",
-   "options": "All\nFixed values\nMy Department\nWarehouses of my Department\nWarehouses with no Department",
+   "options": "All\nFixed values",
    "default": "All",
-   "description": "Warehouse or Department only."
+   "description": "Available sources are supplied by the installed approval catalog."
   },
   {
    "fieldname": "scope_values_summary",

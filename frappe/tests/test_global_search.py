@@ -1,12 +1,58 @@
 # Copyright (c) 2022, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
 
+from unittest import TestCase
+from unittest.mock import MagicMock, patch
+
 import frappe
 from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 from frappe.desk.page.setup_wizard.install_fixtures import update_global_search_doctypes
 from frappe.tests import IntegrationTestCase
 from frappe.tests.utils import make_test_objects
 from frappe.utils import global_search, now_datetime
+
+
+class TestSearchPermissionMessages(TestCase):
+	def test_permission_checks_preserve_existing_messages_and_restore_mute_flag(self):
+		hits = [
+			frappe._dict(doctype="Event", name=name, rank=1)
+			for name in ("hidden", "denied", "visible")
+		]
+		query = MagicMock()
+		for method in ("select", "where", "orderby", "limit"):
+			getattr(query, method).return_value = query
+		query.run.return_value = hits
+		qb = MagicMock()
+		qb.from_.return_value = query
+		flags = frappe._dict(mute_messages=False, print_messages=False)
+		messages = [frappe._dict(message="Existing message")]
+
+		def may_read(doctype, doc):
+			if doc.name == "hidden":
+				frappe.msgprint("Hidden")
+				return False
+			if doc.name == "denied":
+				frappe.throw("Denied", frappe.PermissionError)
+			return True
+
+		with (
+			patch(
+				"frappe.desk.doctype.global_search_settings.global_search_settings.get_doctypes_for_global_search",
+				return_value=["Event"],
+			),
+			patch("frappe.query_builder.functions.Match"),
+			patch.object(frappe, "qb", qb),
+			patch.object(frappe, "flags", flags),
+			patch.object(frappe.local, "message_log", messages, create=True),
+			patch.object(frappe, "get_user") as get_user,
+			patch.object(frappe, "get_meta", return_value=frappe._dict()),
+			patch.object(frappe, "get_lazy_doc", side_effect=lambda doctype, name: frappe._dict(name=name)),
+			patch.object(frappe, "has_permission", side_effect=may_read),
+		):
+			get_user.return_value.get_can_read.return_value = ["Event"]
+			self.assertEqual(global_search.search("Event"), [hits[2]])
+			self.assertEqual(frappe.get_message_log(), [{"message": "Existing message"}])
+			self.assertFalse(flags.mute_messages)
 
 
 class TestGlobalSearch(IntegrationTestCase):

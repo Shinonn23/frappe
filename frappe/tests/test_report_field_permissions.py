@@ -187,6 +187,7 @@ class TestReportFieldPermissions(TestCase):
 
 	def test_report_policy_hooks_receive_actual_viewer_and_filtered_data(self):
 		self.report.name = "Private Report"
+		self.report.custom_report = "Saved Private Report"
 		self.hooks.return_value = ["custom_app.report_filter"]
 		data = {"columns": [{"fieldname": "secret"}], "result": [{"secret": 10}]}
 		with patch.object(frappe, "call", return_value={"columns": [], "result": []}) as call:
@@ -196,6 +197,7 @@ class TestReportFieldPermissions(TestCase):
 		call.assert_called_once_with(
 			"custom_app.report_filter",
 			report_name="Private Report",
+			requested_report_name="Saved Private Report",
 			user="viewer@example.com",
 			filters={"value_quantity": "Quantity"},
 			result={"columns": [], "result": [{}]},
@@ -208,7 +210,7 @@ class TestReportFieldPermissions(TestCase):
 		data = {"columns": [{"fieldname": "qty"}], "result": [{"qty": 2}], "chart": {"values": [5]}}
 		original = deepcopy(data)
 
-		def mutate(method, *, report_name, result, user, filters):
+		def mutate(method, *, report_name, requested_report_name, result, user, filters):
 			result["chart"]["values"].clear()
 			result["columns"][0]["label"] = "Changed"
 			return result
@@ -261,6 +263,7 @@ class TestReportFieldPermissions(TestCase):
 			patch.object(query_report, "get_report_doc", return_value=self.report),
 			patch.object(frappe, "has_permission", return_value=True),
 			patch.object(query_report, "get_prepared_report_result", return_value=cached),
+			patch.object(query_report, "send_link_titles"),
 		):
 			result = query_report._run(report_name="Orders", user="reader@example.com")
 		self.assertEqual(result["result"], [{}])
@@ -632,7 +635,7 @@ class TestReportFieldPermissions(TestCase):
 	def test_native_cached_positional_rows_support_field_masking_and_shared_documents(self):
 		with patch.object(frappe, "logger", return_value=logging.getLogger(__name__)):
 			from frappe.desk import query_report
-			from frappe.model import db_query
+			from frappe.model.utils import mask
 		self.meta["Order"].get_masked_fields = lambda: [frappe._dict(fieldname="secret")]
 		columns = [
 			{"fieldname": "name", "fieldtype": "Link", "options": "Order"},
@@ -646,7 +649,7 @@ class TestReportFieldPermissions(TestCase):
 				patch.object(
 					query_report, "get_user_match_filters", return_value={"Order": [{"Order": ["Other"]}]}
 				),
-				patch.object(db_query, "mask_field_value", return_value="***"),
+				patch.object(mask, "mask_field_value", return_value="***"),
 			):
 				filtered = query_report.get_filtered_data("Order", columns, [row], "reader@example.com")
-			self.assertEqual(filtered, [["ORDER-1", "***"]])
+				self.assertEqual(filtered, [["ORDER-1", "***"]])

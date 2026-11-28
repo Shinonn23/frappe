@@ -109,18 +109,9 @@ frappe.ui.form.States = class FormStates {
 			transitions.forEach((d) => {
 				if (frappe.user_roles.includes(d.allowed) && has_approval_access(d)) {
 					added = true;
-					me.frm.page.add_action_item(__(d.action), function () {
-						if (
-							frappe.workflow?.workflows?.[me.frm.doctype]
-								?.enable_action_confirmation
-						) {
-							frappe.confirm(__("Are you sure you want to {0}?", [d.action]), () =>
-								me.handle_workflow_action(d)
-							);
-						} else {
-							me.handle_workflow_action(d);
-						}
-					});
+					me.frm.page.add_action_item(__(d.action), () =>
+						me.handle_workflow_action(d, { confirm: true })
+					);
 				}
 			});
 
@@ -128,27 +119,51 @@ frappe.ui.form.States = class FormStates {
 		});
 	}
 
-	handle_workflow_action(transition) {
-		var me = this;
-		// set the workflow_action for use in form scripts
-		frappe.dom.freeze();
-		me.frm.selected_workflow_action = transition.action;
-		me.frm.script_manager.trigger("before_workflow_action").then(() => {
-			frappe
-				.xcall("frappe.model.workflow.apply_workflow", {
-					doc: me.frm.doc,
-					action: transition.action,
-				})
-				.then((doc) => {
-					frappe.model.sync(doc);
-					me.frm.refresh();
-					me.frm.selected_workflow_action = null;
-					me.frm.script_manager.trigger("after_workflow_action");
-				})
-				.finally(() => {
-					frappe.dom.unfreeze();
+	async handle_workflow_action(transition, { confirm = false } = {}) {
+		if (this.workflow_action_in_progress) return;
+
+		const { frm } = this;
+		const docname = frm.doc.name;
+		this.workflow_action_in_progress = true;
+		let frozen = false;
+		try {
+			if (confirm && frappe.workflow.workflows[frm.doctype]?.enable_action_confirmation) {
+				const confirmed = await new Promise((resolve) => {
+					frappe.confirm(
+						__("Are you sure you want to {0}?", [transition.action]),
+						() => resolve(true),
+						() => resolve(false)
+					);
 				});
-		});
+				if (!confirmed || frm.doc.name !== docname) return;
+			}
+
+			// Before-action hooks can ask for confirmation and need an interactive screen.
+			frm.selected_workflow_action = transition.action;
+			await frm.script_manager.trigger("before_workflow_action");
+			if (frm.doc.name !== docname) return;
+
+			// Form scripts can provide a plain-text message for a particular transition.
+			const message = frm.get_workflow_action_freeze_message?.(transition);
+			frappe.dom.freeze(message ? frappe.utils.escape_html(message) : undefined);
+			frozen = true;
+			const doc = await frappe.xcall("frappe.model.workflow.apply_workflow", {
+				doc: frm.doc,
+				action: transition.action,
+			});
+			frappe.model.sync(doc);
+			if (frm.doc.name !== docname) return;
+			frm.refresh();
+			frm.selected_workflow_action = null;
+			frm.script_manager.trigger("after_workflow_action");
+		} catch (error) {
+			// A dismissed confirmation rejects without an error.
+			if (error != null) throw error;
+		} finally {
+			frm.selected_workflow_action = null;
+			this.workflow_action_in_progress = false;
+			if (frozen) frappe.dom.unfreeze();
+		}
 	}
 
 	setup_btn(action_added) {

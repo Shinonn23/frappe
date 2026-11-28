@@ -12,12 +12,8 @@ import frappe
 import frappe.desk.reportview
 from frappe import _
 from frappe.core.utils import ljust_list
-from frappe.desk.report_permissions import (
-	ReportFieldPermissions,
-	filter_cached_report_data,
-	filter_report_data,
-)
 from frappe.desk.link_title import get_report_link_titles, send_link_titles
+from frappe.desk.report_permissions import ReportFieldPermissions, filter_cached_report_data
 from frappe.desk.reportview import clean_params, parse_json
 from frappe.model.utils import render_include
 from frappe.modules import get_module_path, scrub
@@ -316,7 +312,16 @@ def _run(
 	if sbool(are_default_filters) and report.get("custom_filters"):
 		filters = report.custom_filters
 
-	is_prepared_report = report.prepared_report and not sbool(ignore_prepared_report) and not custom_columns
+	validate_report_run(report_name, report, filters, user)
+	is_prepared_report = (
+		report.prepared_report
+		and not sbool(ignore_prepared_report)
+		and not custom_columns
+		and all(
+			frappe.call(hook, report_name=report_name, report=report, user=user)
+			for hook in frappe.get_hooks("report_prepared_report_permission")
+		)
+	)
 
 	try:
 		if is_prepared_report:
@@ -345,8 +350,8 @@ def _run(
 		frappe.log_error("Report execution failed for: {}".format(report_name))
 		raise
 
-	filter_data = filter_cached_report_data if is_prepared_report else filter_report_data
-	result = filter_data(report, result, user, filters)
+	if is_prepared_report:
+		result = filter_cached_report_data(report, result, user, filters)
 	result.setdefault("add_total_row", report.add_total_row and not result.get("skip_total_row", False))
 
 	if sbool(are_default_filters) and report.get("custom_filters"):
@@ -357,6 +362,14 @@ def _run(
 	send_link_titles(get_report_link_titles(columns, result.get("result")))
 
 	return result
+
+
+def validate_report_run(report_name, report, filters, user, validators=None):
+	"""Run installed report policies on the effective filters before executing or reading cached data."""
+	if validators is None:
+		validators = frappe.get_hooks("report_run_validators")
+	for validator in validators:
+		frappe.call(validator, report_name=report_name, report=report, filters=filters, user=user)
 
 
 def add_custom_column_data(custom_columns, result):
@@ -459,6 +472,9 @@ def export_query():
 	export_in_background = int(form_params.export_in_background or 0)
 	if export_in_background:
 		user = frappe.session.user
+		if validators := frappe.get_hooks("report_run_validators"):
+			report = get_report_doc(report_name, user=user)
+			validate_report_run(report_name, report, form_params.filters, user, validators=validators)
 		user_email = frappe.get_cached_value("User", user, "email")
 		frappe.enqueue(
 			"frappe.desk.query_report.run_export_query_job",
@@ -481,10 +497,11 @@ def export_query():
 def run_export_query_job(user_email: str, form_params, csv_params):
 	from frappe.desk.utils import send_report_email
 
-	report_name, file_extension, content = _export_query(form_params, csv_params, populate_response=False)
-	send_report_email(
-		user_email, report_name, file_extension, content, attached_to_name=form_params.report_name
-	)
+	if exported := _export_query(form_params, csv_params, populate_response=False):
+		report_name, file_extension, content = exported
+		send_report_email(
+			user_email, report_name, file_extension, content, attached_to_name=form_params.report_name
+		)
 
 
 def _export_query(form_params, csv_params, populate_response=True):

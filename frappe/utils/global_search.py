@@ -528,6 +528,8 @@ def search(text: str, start: int = 0, limit: int = 20, doctype: str = ""):
 	for doctype in allowed_doctypes:
 		for r in results:
 			if r.doctype == doctype and r.rank > 0.0:
+				previous_mute = frappe.flags.mute_messages
+				frappe.flags.mute_messages = True
 				try:
 					meta = frappe.get_meta(r.doctype)
 					doc = frappe.get_lazy_doc(r.doctype, r.name)
@@ -538,7 +540,10 @@ def search(text: str, start: int = 0, limit: int = 20, doctype: str = ""):
 					if frappe.has_permission(r.doctype, doc=doc):
 						sorted_results.append(r)
 				except Exception:
-					frappe.clear_messages()
+					# A stale or inaccessible match should not interrupt the search.
+					continue
+				finally:
+					frappe.flags.mute_messages = previous_mute
 
 	return sorted_results
 

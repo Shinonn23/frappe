@@ -4,18 +4,18 @@ frappe.provide("frappe.profile_permissions");
 	const api = frappe.profile_permissions;
 	const handoff_handlers = new Set();
 	const escape = (value) => frappe.utils.escape_html(String(value ?? ""));
-	const scope_sources = (kind, catalog = {}) =>
-		catalog.scope_sources?.[kind] ||
-		{
-			All: ["All"],
-			Department: ["Fixed values", "My Department", "Departments I head"],
-			Company: ["Fixed values", "My Company"],
-			Warehouse: [
-				"Fixed values",
-				"Warehouses of my Department",
-				"Warehouses with no Department",
-			],
-		}[kind] || ["Fixed values"];
+	function scope_sources(kind, catalog = {}, saved) {
+		const choices =
+			catalog.scope_sources?.[kind] || (kind === "All" ? ["All"] : ["Fixed values"]);
+		if (
+			saved?.scope_source &&
+			saved.scope_kind === kind &&
+			!choices.includes(saved.scope_source)
+		) {
+			return [...choices, saved.scope_source];
+		}
+		return choices;
+	}
 	const writable = (frm) =>
 		Boolean(frm.perm?.some((perm) => perm.write)) &&
 		!frm.doc.docstatus &&
@@ -111,13 +111,21 @@ frappe.provide("frappe.profile_permissions");
 		changed(frm);
 		return true;
 	}
-	function validate(values, step, catalog = {}) {
+	function validate(values, step, catalog = {}, row) {
 		if (!step) return __("Choose an available workflow permission.");
 		if (!step.scope_policy) {
-			if (!["All", ...(step.allowed_scopes || [])].includes(values.scope_kind)) {
+			const saved = row?.step === step.step_id ? row : null;
+			const unchanged_scope =
+				saved &&
+				saved.scope_kind === values.scope_kind &&
+				saved.scope_source === values.scope_source;
+			if (
+				!unchanged_scope &&
+				!["All", ...(step.allowed_scopes || [])].includes(values.scope_kind)
+			) {
 				return __("Choose an allowed scope.");
 			}
-			if (!scope_sources(values.scope_kind, catalog).includes(values.scope_source)) {
+			if (!scope_sources(values.scope_kind, catalog, saved).includes(values.scope_source)) {
 				return __("Choose where the scope comes from.");
 			}
 			if (values.scope_source === "Fixed values" && !values.fixed_values?.length) {
@@ -170,7 +178,7 @@ frappe.provide("frappe.profile_permissions");
 					  }
 			);
 		}
-		const error = validate(next, step, catalog);
+		const error = validate(next, step, catalog, row);
 		if (error) return { error };
 		for (const field of ["max_amount", "max_percent", "max_grade"]) {
 			if (!ceilings(step.limit_kind).includes(field)) {
@@ -194,16 +202,25 @@ frappe.provide("frappe.profile_permissions");
 		changed(frm);
 		return true;
 	}
-	function apply_handoff_scope(frm, row, scopes) {
+	function apply_handoff_scope(frm, row, scopes, catalog = {}) {
 		if (!writable(frm) || !(frm.doc.handoff_grants || []).includes(row))
 			return __("This assignment is no longer editable.");
+		const kinds = catalog.handoff_scope_kinds || [];
+		const existing = scope_values(frm.doc, row);
 		if (
 			!scopes.length ||
 			scopes.some(
-				(item) => !["Department", "Warehouse"].includes(item.scope_doctype) || !item.value
+				(item) =>
+					!item.value ||
+					(!kinds.includes(item.scope_doctype) &&
+						!existing.some(
+							(value) =>
+								value.scope_doctype === item.scope_doctype &&
+								value.value === item.value
+						))
 			)
 		) {
-			return __("Choose at least one Department or Warehouse value.");
+			return __("Choose at least one allowed scope value.");
 		}
 		row.rule_key ||= frappe.utils.get_random(10);
 		frm.doc.approval_scope_values = (frm.doc.approval_scope_values || []).filter(

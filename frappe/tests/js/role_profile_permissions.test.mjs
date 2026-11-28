@@ -120,11 +120,7 @@ const plain = (value) => JSON.parse(JSON.stringify(value));
 
 test("catalog scope kinds and sources control choices; fixed scopes and ceilings validate", () => {
   const { api } = load();
-  assert.deepEqual(plain(api.scope_sources("Department")), [
-    "Fixed values",
-    "My Department",
-    "Departments I head",
-  ]);
+  assert.deepEqual(plain(api.scope_sources("Department")), ["Fixed values"]);
   assert.equal(api.validate(values, step), "");
   assert.match(
     api.validate({ ...values, fixed_values: [] }, step),
@@ -152,8 +148,21 @@ test("catalog scope kinds and sources control choices; fixed scopes and ceilings
     ""
   );
   const catalog = {
-    scope_sources: { Department: ["Fixed values", "Custom Department Source"] },
+    scope_sources: {
+      Department: ["Fixed values", "Custom Department Source"],
+      Employee: ["My Team"],
+    },
   };
+  assert.deepEqual(plain(api.scope_sources("Employee", catalog)), ["My Team"]);
+  const teamStep = { ...step, allowed_scopes: ["Employee"] };
+  assert.equal(
+    api.validate({ ...values, scope_kind: "Employee", scope_source: "My Team" }, teamStep, catalog),
+    ""
+  );
+  assert.match(
+    api.validate({ ...values, scope_kind: "Employee" }, teamStep, catalog),
+    /comes from/
+  );
   assert.equal(
     api.validate(
       { ...values, scope_source: "Custom Department Source", fixed_values: [] },
@@ -182,12 +191,11 @@ test("apply uses keyed scope siblings and removal leaves other authority and han
   assert.equal(frm.doc.approval_scope_values[1].scope_doctype, "Department");
   assert.equal(frm.doc.approval_scope_values[1].value, "Laboratory");
   assert.match(api.summary(row, frm.doc), /Laboratory/);
-  api.apply(
-    frm,
-    row,
-    { ...values, scope_source: "Departments I head", fixed_values: [] },
-    step
-  );
+  const catalog = {scope_sources: {Department: ["Fixed values", "My Department"]}};
+  const retired = { ...values, scope_source: "Departments I head", fixed_values: [] };
+  assert.match(api.validate(retired, step, catalog), /comes from/);
+  assert.equal(api.validate(retired, step, catalog, {...row, ...retired}), "");
+  assert.equal(api.apply(frm, row, {...retired, scope_source: "My Department"}, step, catalog), true);
   assert.equal(frm.doc.approval_grants.length, 1);
   assert.equal(frm.doc.approval_scope_values.length, 1);
   api.remove(frm, row);
@@ -370,6 +378,7 @@ test("relation-owned scopes preserve existing values and display policy instead 
 
 test("handoff fixed scopes validate Departments/Warehouses while preserving approval scopes", () => {
   const { api, frm } = load();
+  const catalog = { handoff_scope_kinds: ["Department", "Warehouse"] };
   api.apply(frm, null, values, step);
   const row = {
     step: "handoff_generic",
@@ -383,18 +392,18 @@ test("handoff fixed scopes validate Departments/Warehouses while preserving appr
     value: "Old Warehouse",
   });
   const before = JSON.stringify(frm.doc);
-  assert.match(api.apply_handoff_scope(frm, row, []), /at least one/);
+  assert.match(api.apply_handoff_scope(frm, row, [], catalog), /at least one/);
   assert.match(
     api.apply_handoff_scope(frm, row, [
       { scope_doctype: "Company", value: "Invalid" },
-    ]),
+    ], catalog),
     /at least one/
   );
   assert.equal(JSON.stringify(frm.doc), before);
   assert.equal(
     api.apply_handoff_scope(frm, row, [
       { scope_doctype: "Department", value: "Support" },
-    ]),
+    ], catalog),
     ""
   );
   assert.equal(frm.doc.approval_scope_values.length, 2);
@@ -484,7 +493,7 @@ test("switching Role Profile reauthorizes its catalog instead of reusing the pre
   assert.equal(mounts.length, 6);
 });
 
-function vueEditor(env) {
+function vueEditor(env, scheduleSearch = () => 1) {
   const props = {
     frm: env.frm,
     catalog: env.frm.__permission_catalog,
@@ -510,7 +519,7 @@ function vueEditor(env) {
     reactive: (value) => value,
     watch() {},
     onBeforeUnmount() {},
-    setTimeout: () => 1,
+    setTimeout: scheduleSearch,
     clearTimeout() {},
   };
   vm.runInNewContext(
@@ -539,6 +548,24 @@ test("Vue draft resets scopes explicitly and applies supported choices through t
   assert.equal(env.frm.doc.approval_grants.length, 1);
   assert.equal(env.frm.doc.approval_grants[0].max_amount, 12000);
   assert.equal(env.frm.doc.approval_scope_values[0].value, "Laboratory");
+});
+
+test("editing a saved team scope does not search Employee records", async () => {
+  const env = load();
+  const team = { ...step, allowed_scopes: ["Employee"] };
+  env.frm.__permission_catalog = { steps: [team], scope_sources: { Employee: ["My Team"] } };
+  env.api.apply(env.frm, null, { ...values, scope_kind: "Employee", scope_source: "My Team" }, team);
+  const lookups = [];
+  const tasks = [];
+  env.frappe.xcall = async (_method, args) => {
+    lookups.push(args.doctype);
+    return [];
+  };
+  const editor = vueEditor(env, (callback) => tasks.push(callback));
+  editor.openEditor(env.frm.doc.approval_grants[0]);
+  assert.equal(editor.draft.scope_source, "My Team");
+  for (const task of tasks) await task();
+  assert.deepEqual(lookups, ["Company"]);
 });
 
 test("Vue modal rejects changed rows and permission revocation before Apply", () => {

@@ -31,7 +31,7 @@
    "fieldname": "value_source",
    "fieldtype": "Select",
    "label": "Values From",
-   "options": "All\nFixed values\nMy Department\nMy Company\nWarehouses of my Department\nWarehouses with no Department\nEmployee's own Employee\nMy Territory",
+   "options": "All\nFixed values",
    "default": "Fixed values",
    "in_list_view": 1
   },

@@ -2422,12 +2422,23 @@ frappe.ui.form.Form = class FrappeForm {
 	}
 
 	show_workflow_read_only_banner() {
-		if (!this.read_only) {
+		const doc = this.doc;
+		if (!this.read_only || doc?.docstatus !== 0) {
+			this.$workflow_read_only_banner?.remove();
+			this.$workflow_read_only_banner = null;
 			return;
 		}
 
-		const _show_read_only_banner = () => {
-			this.dashboard.set_headline(
+		const show_banner = () => {
+			if (
+				this.doc !== doc ||
+				doc.docstatus !== 0 ||
+				!this.read_only ||
+				this.$workflow_read_only_banner?.parent().length
+			) {
+				return;
+			}
+			this.$workflow_read_only_banner = this.dashboard?.set_headline(
 				__("This form is not editable due to a Workflow."),
 				"blue",
 				true
@@ -2435,9 +2446,9 @@ frappe.ui.form.Form = class FrappeForm {
 		};
 
 		if (this.dashboard) {
-			_show_read_only_banner();
+			show_banner();
 		} else {
-			frappe.after_ajax(_show_read_only_banner);
+			frappe.after_ajax(show_banner);
 		}
 	}
 };

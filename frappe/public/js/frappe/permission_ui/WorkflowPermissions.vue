@@ -141,11 +141,7 @@
 					</p>
 					<template v-else-if="dialogMode === 'handoff'">
 						<p class="text-sm text-ink-gray-5">
-							{{
-								__(
-									"Choose Departments or Warehouses for this hand-off assignment."
-								)
-							}}
+							{{ __("Choose scope values for this hand-off assignment.") }}
 						</p>
 						<div
 							v-for="(scope, index) in handoffDraft"
@@ -155,7 +151,7 @@
 							<FormControl
 								type="select"
 								:label="__('Scope')"
-								:options="['Department', 'Warehouse']"
+								:options="handoffScopeOptions(scope)"
 								:model-value="scope.scope_doctype"
 								@update:model-value="changeHandoffKind(scope, $event)"
 							/>
@@ -176,9 +172,12 @@
 								>{{ __("Remove") }}</Button
 							>
 						</div>
-						<Button icon-left="plus" @click="addHandoffValue">{{
-							__("Add Value")
-						}}</Button>
+						<Button
+							v-if="handoffScopeKinds.length"
+							icon-left="plus"
+							@click="addHandoffValue"
+							>{{ __("Add Value") }}</Button
+						>
 					</template>
 					<template v-else>
 						<FormControl
@@ -422,11 +421,21 @@ const selectedStepOption = computed(() =>
 		  }
 		: null
 );
+const savedScope = computed(() =>
+	selectedRow.value?.step === draft.step ? selectedRow.value : null
+);
 const scopeOptions = computed(() => [
 	"",
-	...new Set(["All", ...(selectedStep.value?.allowed_scopes || [])]),
+	...new Set([
+		"All",
+		...(selectedStep.value?.allowed_scopes || []),
+		...(savedScope.value?.scope_kind ? [savedScope.value.scope_kind] : []),
+	]),
 ]);
-const sourceOptions = computed(() => api.scope_sources(draft.scope_kind, props.catalog));
+const sourceOptions = computed(() =>
+	api.scope_sources(draft.scope_kind, props.catalog, savedScope.value)
+);
+const handoffScopeKinds = computed(() => props.catalog.handoff_scope_kinds || []);
 const limitFields = computed(() => api.ceilings(selectedStep.value?.limit_kind));
 const limitLabels = {
 	max_amount: "Max Amount",
@@ -473,7 +482,7 @@ function openEditor(row) {
 	if (!startDialog("edit", row)) return;
 	Object.assign(draft, api.editor_values(props.frm.doc, row, steps.value.get(row?.step)));
 	searchLinks("Company", "");
-	if (draft.scope_kind && draft.scope_kind !== "All") searchLinks(draft.scope_kind, "");
+	if (draft.scope_source === "Fixed values") searchLinks(draft.scope_kind, "");
 }
 function openRemove(row) {
 	startDialog("remove", row);
@@ -501,12 +510,13 @@ function changeStep(id) {
 	error.value = "";
 }
 function changeScope(kind) {
+	const source = api.scope_sources(kind, props.catalog)[0] || "";
 	Object.assign(draft, {
 		scope_kind: kind,
-		scope_source: kind === "All" ? "All" : "Fixed values",
+		scope_source: source,
 		fixed_values: [],
 	});
-	if (kind && kind !== "All") searchLinks(kind, "");
+	if (source === "Fixed values") searchLinks(kind, "");
 }
 function changeSource(source) {
 	draft.scope_source = source;
@@ -517,9 +527,14 @@ function changeHandoffKind(scope, kind) {
 	scope.value = "";
 	searchLinks(kind, "");
 }
+function handoffScopeOptions(scope) {
+	return [...new Set([...handoffScopeKinds.value, scope.scope_doctype].filter(Boolean))];
+}
 function addHandoffValue() {
-	handoffDraft.value.push({ scope_doctype: "Department", value: "" });
-	searchLinks("Department", "");
+	const kind = handoffScopeKinds.value[0];
+	if (!kind) return;
+	handoffDraft.value.push({ scope_doctype: kind, value: "" });
+	searchLinks(kind, "");
 }
 function setNotification(row, key, value) {
 	api.set_notification(props.frm, row, key, value);
@@ -541,7 +556,7 @@ function saveDialog() {
 	if (dialogMode.value === "remove") {
 		if (api.remove(props.frm, row)) showDialog.value = false;
 	} else if (dialogMode.value === "handoff") {
-		error.value = api.apply_handoff_scope(props.frm, row, handoffDraft.value);
+		error.value = api.apply_handoff_scope(props.frm, row, handoffDraft.value, props.catalog);
 		if (!error.value) showDialog.value = false;
 	} else {
 		const step = steps.value.get(draft.step);

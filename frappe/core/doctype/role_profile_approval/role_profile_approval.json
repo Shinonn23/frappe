@@ -96,7 +96,7 @@
    "fieldname": "scope_kind",
    "fieldtype": "Select",
    "label": "Scope",
-   "options": "All\nCompany\nDepartment\nWarehouse\nItem Group\nProduct Group\nCustomer Group\nPrice List\nEmployee",
+   "options": "All",
    "default": "All",
    "description": "Only a scope the step allows (Approval Step: Allowed Scopes)."
   },
@@ -104,7 +104,7 @@
    "fieldname": "scope_source",
    "fieldtype": "Select",
    "label": "Scope Source",
-   "options": "All\nFixed values\nMy Department\nMy Company\nWarehouses of my Department\nWarehouses with no Department\nMy Team",
+   "options": "All\nFixed values",
    "default": "All"
   },
   {

@@ -100,7 +100,8 @@ def _may_manage():
 	)
 
 
-def _locked(doc):
+def raise_system_todo_locked(doc):
+	"""Explain which document must be acted on to close the system ToDo."""
 	doctype, name = task_document(doc)
 	frappe.throw(_(LOCK_MESSAGE).format(doctype or _("the document"), name or ""), frappe.PermissionError)
 
@@ -149,7 +150,7 @@ def validate_system_todo(doc, *, now=None):
 		if doc.is_new():
 			frappe.throw(_("Tasks of this kind are made by the system."), frappe.PermissionError)
 		if _changed(doc, before, LOCKED_FIELDS):
-			_locked(before)
+			raise_system_todo_locked(before)
 	elif not manage and not frappe.flags.get(TODO_FLAG):
 		if _changed(doc, before, SYSTEM_FIELDS):
 			frappe.throw(_("Tasks of this kind are made by the system."), frappe.PermissionError)
@@ -159,4 +160,4 @@ def validate_system_todo(doc, *, now=None):
 def validate_trash_system_todo(doc):
 	"""Refuse deletion of a system task by a non-privileged user."""
 	if doc.get("task_kind") and not _may_manage():
-		_locked(doc)
+		raise_system_todo_locked(doc)

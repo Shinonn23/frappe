@@ -45,7 +45,7 @@
    "unique": 1,
    "set_only_once": 1,
    "in_list_view": 1,
-   "description": "The permanent key. Written in code (workflows/steps.py); never renamed or deleted."
+   "description": "The permanent key supplied by the installed approval catalog."
   },
   {
    "fieldname": "kind",
@@ -58,9 +58,8 @@
   },
   {
    "fieldname": "flow",
-   "fieldtype": "Select",
+   "fieldtype": "Data",
    "label": "Flow",
-   "options": "P2P\nO2C\nStock\nBorrowing\nService\nHR\nAccess",
    "reqd": 1,
    "in_list_view": 1,
    "in_standard_filter": 1
@@ -196,24 +195,6 @@
  "permissions": [
   {
    "role": "System Manager",
-   "read": 1,
-   "report": 1,
-   "export": 1
-  },
-  {
-   "role": "IT Access Administrator",
-   "read": 1,
-   "report": 1,
-   "export": 1
-  },
-  {
-   "role": "Managing Director",
-   "read": 1,
-   "report": 1,
-   "export": 1
-  },
-  {
-   "role": "Chief Executive Officer",
    "read": 1,
    "report": 1,
    "export": 1

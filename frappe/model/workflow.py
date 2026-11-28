@@ -48,7 +48,8 @@ def get_transitions(
 	"""Return list of possible transitions for the given doc"""
 	from frappe.model.document import Document
 
-	if not isinstance(doc, Document):
+	from_form = not isinstance(doc, Document)
+	if from_form:
 		doc = frappe.get_doc(frappe.parse_json(doc))
 		doc.load_from_db()
 
@@ -56,6 +57,12 @@ def get_transitions(
 		return []
 
 	doc.check_permission("read")
+
+	# Form reads may refresh derived values. Workflow execution uses the persisted values.
+	if from_form:
+		preparers = frappe.get_hooks("workflow_transition_preparers") or {}
+		for hook in preparers.get(doc.doctype, []):
+			frappe.get_attr(hook)(doc)
 
 	workflow = workflow or get_workflow(doc.doctype)
 	current_state = doc.get(workflow.workflow_state_field)
