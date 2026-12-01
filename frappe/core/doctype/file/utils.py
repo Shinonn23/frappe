@@ -493,7 +493,13 @@ def relink_mismatched_files(doc: "Document") -> None:
 				if file_url:
 					frappe.db.set_value(
 						"File",
-						{"file_url": file_url, "attached_to_name": doc.__temporary_name},
+						{
+							"file_url": file_url,
+							"attached_to_doctype": doc.doctype,
+							"attached_to_name": doc.__temporary_name,
+							"attached_to_field": child_df.fieldname,
+							"owner": frappe.session.user,
+						},
 						{"attached_to_name": doc.name},
 					)
 	# delete temporary name after relinking is done
