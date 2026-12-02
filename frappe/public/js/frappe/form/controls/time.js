@@ -33,7 +33,8 @@ frappe.ui.form.ControlTime = class ControlTime extends frappe.ui.form.ControlDat
 					this.$input.trigger("change");
 				}
 			},
-			onShow: () => {
+			onShow: (_, animation_completed) => {
+				if (animation_completed) return;
 				$(".datepicker--button:visible").text(__("Now"));
 
 				this.update_datepicker_position();
@@ -98,6 +99,7 @@ frappe.ui.form.ControlTime = class ControlTime extends frappe.ui.form.ControlDat
 			}
 			return this.eval_expression(value, "time");
 		}
+		return value;
 	}
 	format_for_input(value) {
 		if (value) {

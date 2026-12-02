@@ -135,6 +135,9 @@ class Database:
 		# You can still use savepoint with partial rollback.
 		self._disable_transaction_control = 0
 
+		# inside `read_only()`: every transaction begins read-only
+		self.in_read_only_transaction = False
+
 		# self.db_type: str
 		# self.last_query (lazy) attribute of last sql query executed
 
@@ -154,10 +157,24 @@ class Database:
 		except Exception as e:
 			self.logger.warning(f"Couldn't set execution timeout {e}")
 
-	def set_execution_timeout(self, seconds: int):
+	def set_execution_timeout(self, seconds: float):
 		"""Set session speicifc timeout on exeuction of statements.
 		If any statement takes more time it will be killed along with entire transaction."""
 		raise NotImplementedError
+
+	def get_execution_timeout(self) -> float:
+		"""Return the session timeout on execution of statements, in seconds."""
+		raise NotImplementedError
+
+	@contextmanager
+	def execution_timeout(self, seconds: float):
+		"""Apply an execution timeout inside the block, then restore the previous one."""
+		previous_timeout = self.get_execution_timeout()
+		self.set_execution_timeout(seconds)
+		try:
+			yield
+		finally:
+			self.set_execution_timeout(previous_timeout)
 
 	def use(self, db_name):
 		"""`USE` db_name."""
@@ -282,7 +299,9 @@ class Database:
 
 			elif self.is_read_only_mode_error(e):
 				frappe.throw(
-					_(
+					_("This runs in a read-only transaction, so it can not write.")
+					if self.in_read_only_transaction
+					else _(
 						"Site is running in read only mode for maintenance or site update, this action can not be performed right now. Please try again later."
 					),
 					title=_("In Read Only Mode"),
@@ -425,7 +444,7 @@ class Database:
 
 	def lazy_mogrify(self, query: Query, values: QueryValues) -> LazyMogrify:
 		"""Wrap the object with str to generate mogrified query."""
-		return LazyMogrify(query, values)
+		return LazyMogrify(query, values, self)
 
 	def explain_query(self, query, values=EmptyQueryValues):
 		"""Print `EXPLAIN` in error log."""
@@ -1169,14 +1188,48 @@ class Database:
 		return defaults.get(frappe.scrub(key))
 
 	def begin(self, *, read_only=False):
-		read_only = read_only or frappe.flags.read_only
+		read_only = read_only or frappe.flags.read_only or self.in_read_only_transaction
 		mode = "READ ONLY" if read_only else ""
 		self.sql(f"START TRANSACTION {mode}")
+
+	@contextmanager
+	def read_only(self):
+		"""Run the block in a read-only transaction: the database refuses every write in it, and a
+		`commit()` or `rollback()` inside begins another read-only one. A commit inside is a
+		rollback, so callbacks queued for after a commit don't run.
+
+		It covers this connection's transaction only, not writes deferred past it
+		(`deferred_insert`, `commit_after_response`) or a replica's connection. The open
+		transaction must have no writes or after-commit callbacks: commit or roll it back first."""
+		if self.in_read_only_transaction:
+			yield
+			return
+		if self.transaction_writes or len(self.after_commit) or self._disable_transaction_control:
+			frappe.throw(
+				_("Commit or roll back the open transaction before starting a read-only one."),
+				title=_("Open Transaction"),
+			)
+		self.in_read_only_transaction = True
+		try:
+			self._set_session_read_only(True)
+			self.rollback()
+			yield
+		finally:
+			self.in_read_only_transaction = False
+			self._set_session_read_only(False)
+			self.rollback()
+
+	def _set_session_read_only(self, read_only: bool) -> None:
+		# on MariaDB, DDL or a raw COMMIT ends a read-only transaction; a read-only session refuses it
+		if self.db_type == "mariadb":
+			self.sql(f"SET SESSION TRANSACTION {'READ ONLY' if read_only else 'READ WRITE'}")
 
 	def commit(self, *, chain=False):
 		"""Commit current transaction. Calls SQL `COMMIT`."""
 		if getattr(self, "_gcs_rollback_failed", False) is True:
 			raise RuntimeError("A GCS savepoint rollback failed; roll back the entire transaction")
+		if self.in_read_only_transaction:
+			return self.rollback(chain=chain)
 		if self._disable_transaction_control:
 			warnings.warn(message=TRANSACTION_DISABLED_MSG, stacklevel=2)
 			return
@@ -1197,7 +1250,26 @@ class Database:
 		self._gcs_savepoints = []
 		self._gcs_savepoint_offsets = {}
 		self._gcs_overwrite_history = []
-		self.after_commit.run()
+		self.run_after_transaction_callbacks(self.after_commit)
+
+	def run_after_transaction_callbacks(self, callbacks: CallbackManager):
+		"""Run the callbacks queued for after the commit or rollback, logging the ones that fail.
+
+		The transaction has settled by now and these callbacks are side effects that can not
+		undo it, so raising here would only destroy the response of a request whose database
+		work is already finished.
+		"""
+		while len(callbacks):
+			try:
+				# the failing callback is already off the queue, so this resumes at the next one
+				callbacks.run()
+			except Exception:
+				if callbacks is self.after_rollback and (
+					getattr(self, "_gcs_rollback_failed", False) is True or getattr(frappe.local, "gcs_overwrites", None)
+				):
+					self._gcs_rollback_failed = True
+					raise
+				frappe.log_error("Failed to run after transaction callback", defer_insert=True)
 
 	def rollback(self, *, save_point=None, chain=False):
 		"""`ROLLBACK` current transaction. Optionally rollback to a known save_point."""
@@ -1222,12 +1294,7 @@ class Database:
 
 			self.value_cache.clear()
 			self._gcs_savepoints = []
-			try:
-				self.after_rollback.run()
-			except Exception:
-				if getattr(self, "_gcs_rollback_failed", False) is True or getattr(frappe.local, "gcs_overwrites", None):
-					self._gcs_rollback_failed = True
-				raise
+			self.run_after_transaction_callbacks(self.after_rollback)
 			self._gcs_savepoint_offsets = {}
 			self._gcs_overwrite_history = []
 			self._gcs_rollback_failed = False
@@ -1507,6 +1574,11 @@ class Database:
 		"""
 		return self.sql_ddl(f"truncate `{get_table_name(doctype)}`")
 
+	def drop_columns(self, doctype: str, columns: list[str]):
+		"""Drop columns from a doctype's table. This runs a DDL command `ALTER TABLE`."""
+		drops = ", ".join(f"DROP `{column}`" for column in columns)
+		self.sql_ddl(f"ALTER TABLE `{get_table_name(doctype)}` {drops}")
+
 	def get_last_created(self, doctype):
 		last_record = self.get_all(doctype, ("creation"), limit=1, order_by="creation desc")
 		if last_record:
@@ -1574,6 +1646,11 @@ class Database:
 		value_iterator = iter(values)
 		while value_chunk := tuple(itertools.islice(value_iterator, chunk_size)):
 			query.insert(*value_chunk).run()
+
+	def create_sequence_table(self):
+		# MariaDB/Postgres have native sequences and need no backing table;
+		# SQLite overrides this to create its emulation table at site setup.
+		pass
 
 	def create_sequence(self, *args, **kwargs):
 		from frappe.database.sequence import create_sequence

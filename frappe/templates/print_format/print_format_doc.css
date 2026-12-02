@@ -55,6 +55,17 @@
 	color: inherit;
 }
 
+.print-format-doc .field .value.value--colored a,
+.print-format-doc .field .value.value--colored pre,
+.print-format-doc .field .value.value--colored code {
+	color: inherit;
+}
+
+.print-format-doc pre,
+.print-format-doc pre code {
+	word-break: break-word;
+}
+
 /* Left-right (section-level): label shrinks to content width, value takes the rest */
 .print-format-doc .field.left-right,
 .print-format-doc .field.field-inline {
@@ -173,8 +184,21 @@
 	border-spacing: 0;
 	margin: 0;
 	width: 100%;
-	table-layout: fixed;
-	word-break: break-word;
+	overflow-wrap: break-word;
+}
+
+.print-format-doc {
+	container-type: inline-size;
+}
+
+@container (min-width: 160mm) {
+	.print-format-doc .child-table td:is([data-fieldtype="Currency"], [data-fieldtype="Float"], [data-fieldtype="Int"], [data-fieldtype="Percent"]) {
+		white-space: nowrap;
+	}
+}
+
+.print-format-doc .child-table td:is([data-fieldtype="Text"], [data-fieldtype="Small Text"], [data-fieldtype="Long Text"], [data-fieldtype="Text Editor"], [data-fieldtype="HTML Editor"], [data-fieldtype="Code"]) {
+	overflow-wrap: anywhere;
 }
 
 @media print {
@@ -234,7 +258,7 @@
 .print-format-doc .child-table .table td {
 	padding: 0.5em 0.6667em;
 	border: none !important;
-	background-color: var(--white) !important;
+	background-color: var(--pfb-cell-bg, var(--white)) !important;
 	vertical-align: top;
 }
 
@@ -410,7 +434,7 @@
 }
 
 .print-format-doc .child-table .cell-line {
-	word-break: break-word;
+	overflow-wrap: break-word;
 }
 
 .print-format-doc .child-table .cell-line--primary,
@@ -430,6 +454,10 @@
 .print-format-doc .child-table .cell-line--muted-sm {
 	font-size: 0.85em;
 	color: var(--gray-600);
+}
+
+.print-format-doc .child-table .cell-line-label {
+	font-weight: 600;
 }
 
 .print-format-doc .child-table .cell-line * {
@@ -486,6 +514,17 @@
 	width: auto !important;
 }
 
+.print-format-doc .section-columns {
+	margin-left: 0;
+	margin-right: 0;
+}
+.print-format-doc .section-columns > .col:first-child {
+	padding-inline-start: 0;
+}
+.print-format-doc .section-columns > .col:last-child {
+	padding-inline-end: 0;
+}
+
 /* The shared Redesign print style gives .letter-head a 30px bottom margin for
    classic formats. Builder layouts space the letterhead through their own
    section margins, so neutralise it here. body. outranks the print style's
@@ -502,6 +541,10 @@ body.print-format-doc .letter-head,
 .print-format-doc .letter-head img {
 	max-width: 100%;
 	height: auto;
+}
+
+.print-format-doc .custom-html img {
+	max-width: 100%;
 }
 
 .print-format-doc .field[data-fieldtype="Rating"] .rating-star {
@@ -549,8 +592,6 @@ body.print-format-doc .letter-head,
 }
 .print-format-doc .section--grid .section-columns {
 	padding: 0;
-	margin-left: 0;
-	margin-right: 0;
 }
 .print-format-doc .section--grid .col {
 	padding: 0;

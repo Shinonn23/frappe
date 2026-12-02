@@ -12,6 +12,7 @@ from frappe import _, cstr, get_module_path
 from frappe.core.doctype.access_log.access_log import make_access_log
 from frappe.core.doctype.document_share_key.document_share_key import is_expired
 from frappe.printing.doctype.print_format.classic_converter import (
+	is_classic_layout,
 	uses_beta_renderer,
 	uses_legacy_weasyprint,
 )
@@ -74,7 +75,9 @@ def get_context(context) -> PrintContext:
 
 	meta = frappe.get_meta(doc.doctype)
 
-	print_format, standalone = resolve_print_format(None, meta)
+	print_format, standalone = resolve_print_format(
+		None, meta, frappe._dict(doctype=frappe.form_dict.doctype, name=frappe.form_dict.name)
+	)
 	legacy_weasyprint = uses_legacy_weasyprint(print_format)
 	if legacy_weasyprint:
 		standalone = False
@@ -88,6 +91,7 @@ def get_context(context) -> PrintContext:
 		"standalone": standalone,
 		"comment": frappe.session.user,
 		"title": frappe.utils.strip_html(cstr(doc.get_title() or doc.name)),
+		"print_filename": get_print_filename(doc),
 		"lang": frappe.local.lang,
 		"layout_direction": "rtl" if is_rtl() else "ltr",
 		"doctype": frappe.form_dict.doctype,
@@ -97,6 +101,8 @@ def get_context(context) -> PrintContext:
 		"letterhead": letterhead,
 		"no_letterhead": frappe.form_dict.no_letterhead,
 		"pdf_generator": pdf_generator,
+		"style": frappe.form_dict.style,
+		"settings": frappe.as_json(settings, indent=None) if settings else None,
 	}
 
 	if legacy_weasyprint:
@@ -124,6 +130,7 @@ def get_context(context) -> PrintContext:
 			# nosemgrep: frappe-semgrep-rules.rules.security.frappe-ssti
 			action_banner=frappe.render_template("templates/print_formats/print_action_banner.html", context),
 			settings=settings,
+			print_filename=context["print_filename"],
 		)
 	else:
 		body = get_rendered_template(
@@ -147,7 +154,13 @@ def get_context(context) -> PrintContext:
 	context.update(
 		{
 			"body": body,
-			"print_style": "" if standalone else get_print_style(frappe.form_dict.style, print_format),
+			"print_style": ""
+			if standalone
+			else get_print_style(
+				frappe.form_dict.style,
+				print_format,
+				overrides=get_allowed_print_settings_override(doc, settings),
+			),
 		}
 	)
 	return context
@@ -172,26 +185,42 @@ def cast_client_values(document: "Document"):
 				del frappe.local.message_log[messages:]
 
 
-def get_print_format_doc(print_format_name: str, meta: "Meta") -> "PrintFormat" | None:
+def get_print_format_doc(
+	print_format_name: str, meta: "Meta", doc: "Document | None" = None
+) -> "PrintFormat" | None:
 	"""Return print format document."""
-	if not print_format_name:
-		print_format_name = frappe.form_dict.format or meta.default_print_format or "Standard"
+	from frappe.printing.doctype.print_format.print_format import can_print_with, check_print_format_roles
+
+	requested = print_format_name or frappe.form_dict.format
+	print_format_name = requested or meta.default_print_format or "Standard"
 
 	if print_format_name == "Standard":
 		return None
-	else:
-		try:
-			return frappe.get_doc("Print Format", print_format_name)
-		except frappe.DoesNotExistError:
-			# if old name, return standard!
-			return None
+	try:
+		print_format = frappe.get_doc("Print Format", print_format_name)
+	except frappe.DoesNotExistError:
+		# if old name, return standard!
+		return None
+	if can_print_with(print_format):
+		return print_format
+	if print_format_name == requested and requested != meta.default_print_format and not has_share_key(doc):
+		check_print_format_roles(print_format)
+	return None
 
 
-def resolve_print_format(print_format_name: "str | None", meta: "Meta") -> tuple["PrintFormat | None", bool]:
+def resolve_print_format(
+	print_format_name: "str | None", meta: "Meta", doc: "Document | None" = None
+) -> tuple["PrintFormat | None", bool]:
 	"""Resolve a print format name to its document and whether it renders through
 	the builder renderer."""
-	print_format = get_print_format_doc(print_format_name, meta=meta)
+	print_format = get_print_format_doc(print_format_name, meta=meta, doc=doc)
 	return print_format, uses_beta_renderer(print_format)
+
+
+def get_print_filename(doc: "Document") -> str:
+	from frappe.core.doctype.file.utils import get_safe_file_name
+
+	return get_safe_file_name(cstr(doc.name))
 
 
 def get_rendered_template(
@@ -206,7 +235,7 @@ def get_rendered_template(
 	if not frappe.flags.ignore_print_permissions:
 		validate_print_permission(doc)
 
-	print_settings = frappe.get_single("Print Settings").as_dict()
+	print_settings = frappe.get_cached_doc("Print Settings").as_dict()
 	print_settings.update(settings or {})
 
 	if isinstance(no_letterhead, str):
@@ -257,7 +286,7 @@ def get_rendered_template(
 		elif print_format.custom_format:
 			template = get_template_from_string()
 
-		elif print_format.format_data:
+		elif is_classic_layout(print_format.format_data):
 			# set format data
 			format_data = json.loads(print_format.format_data)
 			for df in format_data:
@@ -390,7 +419,7 @@ def convert_markdown(doc: "Document") -> None:
 		if field.fieldtype == "Text Editor":
 			value = doc.get(field.fieldname)
 			if value and "<!-- markdown -->" in value:
-				doc.set(field.fieldname, frappe.utils.md_to_html(value))
+				doc.set(field.fieldname, frappe.utils.sanitize_html(frappe.utils.md_to_html(value)))
 
 
 @frappe.whitelist()
@@ -449,7 +478,71 @@ def get_html_and_style(
 			frappe.clear_last_message()
 			html = None
 
-	return {"html": html, "style": get_print_style(style=style, print_format=print_format)}
+	overrides = get_allowed_print_settings_override(document, frappe.parse_json(settings))
+	print_style = get_print_style(style=style, print_format=print_format, overrides=overrides)
+	return {
+		"html": html,
+		"style": print_style,
+		"page_style": None
+		if is_beta
+		else get_preview_page_css(print_format, overrides, f"<style>{print_style}</style>{cstr(html)}"),
+	}
+
+
+def get_preview_page_css(
+	print_format: "PrintFormat" | None = None, overrides: dict | None = None, html: str = ""
+) -> str:
+	from bs4 import BeautifulSoup
+
+	from frappe.utils.pdf import get_print_format_styles
+	from frappe.utils.pdf_generator.browser import RECEIPT_WIDTHS
+	from frappe.utils.print_format_generator import page_size_mm
+	from frappe.utils.print_utils import convert_uom, parse_float_and_unit, resolve_pdf_generator
+
+	overrides = overrides or {}
+	css = (print_format and print_format.css) or ""
+	page_options = {
+		style.name: style.value
+		for style in get_print_format_styles(BeautifulSoup(f"<style>{css}</style>{html}", "html.parser"))
+		if style.name in ("page-size", "orientation")
+		or (style.name in ("page-width", "page-height") and re.fullmatch(PAGE_LENGTH, style.value.strip()))
+		or (style.name in PAGE_MARGIN_SIDES and re.fullmatch(f"0|{PAGE_LENGTH}", style.value.strip()))
+	}
+	html_pdf = print_format and (print_format.pdf_generator or resolve_pdf_generator()) in (
+		"chrome",
+		"PlutoPrint",
+	)
+	paper_size = html_pdf and print_format.paper_size
+	if any(page_options.get(key) for key in ("page-size", "page-width", "page-height")):
+		paper_size = None
+	elif html_pdf and not paper_size:
+		page_options = get_page_rule_size(css) | page_options
+	if overrides.get("pdf_page_size") or overrides.get("page_orientation") == "Landscape":
+		page_width, page_height = get_page_size_mm(overrides)
+	elif receipt_width := RECEIPT_WIDTHS.get(paper_size):
+		page_width, page_height = parse_float_and_unit(receipt_width)["value"], 0
+	elif paper_size:
+		page_width, page_height = page_size_mm({"pdf_page_size": paper_size})
+	elif page_options.get("page-width") and page_options.get("page-height"):
+		page_width, page_height = (
+			convert_uom(length["value"], length["unit"], "mm", only_number=True)
+			for length in (parse_float_and_unit(page_options[key]) for key in ("page-width", "page-height"))
+		)
+	elif page_options.get("page-size"):
+		page_width, page_height = page_size_mm(
+			frappe.get_cached_doc("Print Settings").as_dict() | {"pdf_page_size": page_options["page-size"]}
+		)
+	else:
+		page_width, page_height = get_page_size_mm(overrides)
+	if cstr(page_options.get("orientation")).lower() == "landscape" and page_width < page_height:
+		page_width, page_height = page_height, page_width
+	return frappe.get_template("templates/print_formats/preview_page.css").render(
+		{
+			"page_width": page_width,
+			"page_height": page_height,
+			"page_margin": get_page_margin(print_format, page_options),
+		}
+	)
 
 
 @frappe.whitelist()
@@ -476,17 +569,26 @@ def get_rendered_raw_commands(
 	}
 
 
-PAGE_SIZE_SETTINGS = ("pdf_page_size", "pdf_page_height", "pdf_page_width")
-
-
 def get_allowed_print_settings_override(doc: "Document", settings: dict | None) -> dict:
 	"""Keep only the Print Settings a caller may override: the doctype's own print
 	toggles, never flags like allow_print_for_draft that the docstatus guard reads."""
 	if not settings:
 		return {}
-	allowed = set(doc.get_print_settings() or []) if hasattr(doc, "get_print_settings") else set()
-	allowed.update(PAGE_SIZE_SETTINGS)
-	return {key: value for key, value in settings.items() if key in allowed}
+	doc_settings = set(doc.get_print_settings() or []) if hasattr(doc, "get_print_settings") else set()
+	page_sizes = frappe.get_meta("Print Settings").get_field("pdf_page_size").options.split("\n")
+	allowed = {}
+	for key, value in settings.items():
+		if key in doc_settings:
+			allowed[key] = cint(value)
+		elif key in ("pdf_page_height", "pdf_page_width"):
+			allowed[key] = flt(value)
+		elif (
+			(key == "pdf_page_size" and value in page_sizes)
+			or (key == "page_orientation" and value in ("", "Portrait", "Landscape"))
+			or (key == "print_font" and isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9 ]*", value))
+		):
+			allowed[key] = value
+	return allowed
 
 
 def validate_print_for_docstatus(doc: "Document", print_settings: dict | None = None) -> None:
@@ -495,7 +597,7 @@ def validate_print_for_docstatus(doc: "Document", print_settings: dict | None = 
 		return
 
 	if print_settings is None:
-		print_settings = frappe.get_single("Print Settings").as_dict()
+		print_settings = frappe.get_cached_doc("Print Settings").as_dict()
 
 	if doc.docstatus.is_draft() and not cint(print_settings.get("allow_print_for_draft")):
 		frappe.throw(_("Not allowed to print draft documents"), frappe.PermissionError)
@@ -528,11 +630,22 @@ def validate_print(doc: "Document", print_settings: dict | None = None) -> None:
 
 
 def run_before_print(doc: "Document", print_settings: dict) -> None:
-	"""Prepare Link titles and fire the document's ``before_print`` hook."""
+	"""Prepare Link titles and markdown values and fire the document's ``before_print`` hook."""
 	doc.flags.in_print = True
 	doc.flags.print_settings = print_settings
 	set_link_titles(doc)
 	doc.run_method("before_print", print_settings)
+	convert_markdown(doc)
+
+
+def has_share_key(doc: "Document | dict | None") -> bool:
+	key = frappe.form_dict.key
+	if not doc or not doc.get("name") or not isinstance(key, str):
+		return False
+	try:
+		return validate_key(key, doc) is not False
+	except frappe.exceptions.LinkExpired:
+		return False
 
 
 def validate_key(key: str, doc: "Document") -> None:
@@ -722,9 +835,14 @@ def has_value(df: "DocField", doc: "Document") -> bool:
 
 
 def get_print_style(
-	style: str | None = None, print_format: "PrintFormat" | None = None, for_legacy: bool = False
+	style: str | None = None,
+	print_format: "PrintFormat" | None = None,
+	for_legacy: bool = False,
+	overrides: dict | None = None,
 ) -> str:
-	print_settings = frappe.get_doc("Print Settings")
+	print_settings = frappe.get_cached_doc("Print Settings")
+	overrides = overrides or {}
+	font = overrides.get("print_font")
 
 	if not style:
 		style = print_settings.print_style or ""
@@ -742,6 +860,11 @@ def get_print_style(
 	if style_css:
 		css = css + "\n" + style_css
 
+	if font:
+		font_url = f"https://fonts.googleapis.com/css?family={font.replace(' ', '+')}:400,500,600,700"
+		css += f'\n@import url("{font_url}");'
+		css += f"\n.print-format, .print-format :is(div, span, td, th, h1, h2, h3, h4) {{ font-family: {font}, sans-serif; }}"
+
 	if flt(print_settings.font_size):
 		css = css + f"\n.print-format {{ font-size: {flt(print_settings.font_size)}pt; }}"
 
@@ -755,56 +878,127 @@ def get_print_style(
 	if print_format and print_format.css:
 		css += "\n\n" + print_format.css
 
+	if overrides.get("pdf_page_size") or overrides.get("page_orientation") == "Landscape":
+		width, height = get_page_size_mm(overrides)
+		css += f"\n.print-format {{ page-size: Custom; page-width: {width}mm; page-height: {height}mm; }}"
+		css += f"\n@page {{ size: {width}mm {height}mm; }}"
+
 	return css
 
 
-def get_page_margin(print_format: "PrintFormat" | None = None) -> str:
-	if not print_format or not print_format.css or print_format.pdf_generator != "chrome":
+def get_page_size_mm(overrides: dict | None = None) -> tuple[float, float]:
+	from frappe.utils.print_format_generator import page_size_mm
+
+	page_settings = frappe.get_cached_doc("Print Settings").as_dict() | (overrides or {})
+	width, height = page_size_mm(page_settings)
+	if page_settings.get("pdf_page_size") != "Custom":
+		width, height = sorted((width, height))
+	if page_settings.get("page_orientation") == "Landscape":
+		width, height = height, width
+	return width, height
+
+
+def get_page_margin(print_format: "PrintFormat" | None = None, page_options: dict | None = None) -> str:
+	from frappe.utils.print_utils import resolve_pdf_generator
+
+	if not print_format:
 		return " ".join(["15mm"] * 4)
 
-	margins = get_page_rule_margins(print_format.css)
+	html_pdf = (print_format.pdf_generator or resolve_pdf_generator()) in ("chrome", "PlutoPrint")
+	page_rule_margins = get_page_rule_margins(print_format.css) if html_pdf and print_format.css else {}
+	# wkhtmltopdf ignores @page, but like the HTML generators it reads the .print-format margins
+	print_format_margins = {
+		side: value for side, value in (page_options or {}).items() if side in PAGE_MARGIN_SIDES
+	}
+	margins = page_rule_margins | print_format_margins
 	return " ".join(margins.get(side, "15mm") for side in PAGE_MARGIN_SIDES)
 
 
 PAGE_MARGIN_SIDES = ("margin-top", "margin-right", "margin-bottom", "margin-left")
 
 
-def get_page_rule_margins(css: str) -> dict[str, str]:
+PAGE_LENGTH = r"[+-]?(\d*\.)?\d+(px|mm|cm|in)"
+
+
+def get_page_rule_properties(css: str):
 	import cssutils
 
 	cssutils.log.setLog(frappe.logger("cssutils"))
+	rules = list(cssutils.CSSParser(fetcher=lambda url: (None, "")).parseString(css))
+	while rules:
+		rule = rules.pop(0)
+		if isinstance(rule, cssutils.css.CSSPageRule) and not rule.selectorText:
+			yield from rule.style
+		elif isinstance(rule, cssutils.css.CSSMediaRule) and {"all", "print"} & {
+			medium.strip().lower() for medium in rule.media.mediaText.split(",")
+		}:
+			rules[:0] = list(rule.cssRules)
+
+
+def get_page_rule_margins(css: str) -> dict[str, str]:
 	margins = {}
 	important = set()
-	for rule in cssutils.parseString(css):
-		if not isinstance(rule, cssutils.css.CSSPageRule) or rule.selectorText:
+	for prop in get_page_rule_properties(css):
+		if prop.name == "margin" and (values := [v.cssText for v in prop.propertyValue]):
+			top = values[0]
+			right = values[1] if len(values) > 1 else top
+			bottom = values[2] if len(values) > 2 else top
+			left = values[3] if len(values) > 3 else right
+			updates = zip(PAGE_MARGIN_SIDES, (top, right, bottom, left), strict=True)
+		elif prop.name in PAGE_MARGIN_SIDES:
+			updates = [(prop.name, prop.value)]
+		else:
 			continue
-		for prop in rule.style:
-			if prop.name == "margin" and (values := [v.cssText for v in prop.propertyValue]):
-				top = values[0]
-				right = values[1] if len(values) > 1 else top
-				bottom = values[2] if len(values) > 2 else top
-				left = values[3] if len(values) > 3 else right
-				updates = zip(PAGE_MARGIN_SIDES, (top, right, bottom, left), strict=True)
-			elif prop.name in PAGE_MARGIN_SIDES:
-				updates = [(prop.name, prop.value)]
-			else:
+		for side, value in updates:
+			if not re.fullmatch(f"0|{PAGE_LENGTH}", value.strip()):
 				continue
-			for side, value in updates:
-				if not re.fullmatch(r"0|[+-]?(\d*\.)?\d+(px|mm|cm|in)", value.strip()):
-					continue
-				if prop.priority or side not in important:
-					margins[side] = value
-					if prop.priority:
-						important.add(side)
+			if prop.priority or side not in important:
+				margins[side] = value
+				if prop.priority:
+					important.add(side)
 
 	return margins
+
+
+def get_page_rule_size(css: str) -> dict[str, str]:
+	size = {}
+	important = False
+	for prop in get_page_rule_properties(css):
+		if prop.name != "size" or (important and not prop.priority):
+			continue
+		if (value := parse_page_size(prop.value)) is not None:
+			size = value
+			important = important or bool(prop.priority)
+
+	return size
+
+
+def parse_page_size(value: str) -> dict[str, str] | None:
+	from frappe.utils.pdf_generator.browser import PageSize
+
+	page_sizes = {name.lower(): dimensions for name, dimensions in PageSize.page_sizes.items()}
+	parts = value.lower().split()
+	if parts == ["auto"]:
+		return {}
+	if 0 < len(parts) <= 2 and all(re.fullmatch(PAGE_LENGTH, part) for part in parts):
+		return {"page-width": parts[0], "page-height": parts[-1]}
+	size = {}
+	for part in parts:
+		if part in ("portrait", "landscape") and "orientation" not in size:
+			size["orientation"] = part
+		elif part in page_sizes and "page-width" not in size:
+			width, height = sorted(page_sizes[part])
+			size |= {"page-width": f"{width}mm", "page-height": f"{height}mm"}
+		else:
+			return None
+	return size or None
 
 
 def get_font(
 	print_settings: "PrintSettings", print_format: "PrintFormat" | None = None, for_legacy=False
 ) -> str:
 	default = """
-	"InterVariable", "Inter", -apple-system", "BlinkMacSystemFont",
+	"InterVariable", "Inter", "-apple-system", "BlinkMacSystemFont",
 		"Segoe UI", "Roboto", "Oxygen", "Ubuntu", "Cantarell", "Fira Sans", "Droid Sans",
 		"Helvetica Neue", sans-serif;
 	"""
@@ -895,7 +1089,14 @@ window.print();
 // NOTE: doesn't close if print is cancelled in Chrome
 // Changed timeout to 5s from 1s because it blocked mobile view rendering
 setTimeout(function() {
-	window.close();
+	// mobile browsers return from print() while their print dialog is still open
+	if (document.hasFocus()) {
+		window.close();
+	} else {
+		window.addEventListener("focus", function() {
+			window.close();
+		});
+	}
 }, 5000);
 </script>
 """

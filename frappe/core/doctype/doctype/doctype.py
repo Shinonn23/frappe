@@ -2,6 +2,7 @@
 # License: MIT. See LICENSE
 
 import copy
+import functools
 import json
 import os
 import re
@@ -25,9 +26,8 @@ from frappe.model import (
 	no_value_fields,
 	table_fields,
 )
-from frappe.model.base_document import RESERVED_KEYWORDS, get_controller
 from frappe.model.docfield import supports_translation
-from frappe.model.document import Document
+from frappe.model.document import RESERVED_KEYWORDS, Document, get_controller
 from frappe.model.meta import Meta
 from frappe.modules import get_doc_path, make_boilerplate
 from frappe.modules.import_file import get_file_path
@@ -120,6 +120,7 @@ class DocType(Document):
 		documentation: DF.Data | None
 		editable_grid: DF.Check
 		email_append_to: DF.Check
+		enable_upload_first_workflow: DF.Check
 		engine: DF.Literal["InnoDB", "MyISAM"]
 		fields: DF.Table[DocField]
 		force_re_route_to_default_view: DF.Check
@@ -137,6 +138,7 @@ class DocType(Document):
 		is_virtual: DF.Check
 		issingle: DF.Check
 		istable: DF.Check
+		link_display_mode: DF.Literal["Search", "Select"]
 		links: DF.Table[DocTypeLink]
 		make_attachments_public: DF.Check
 		max_attachments: DF.Int
@@ -168,6 +170,7 @@ class DocType(Document):
 		search_fields: DF.Data | None
 		sender_field: DF.Data | None
 		sender_name_field: DF.Data | None
+		show_image_in_link: DF.Check
 		show_name_in_global_search: DF.Check
 		show_preview_popup: DF.Check
 		show_title_field_in_link: DF.Check
@@ -183,6 +186,25 @@ class DocType(Document):
 		translated_doctype: DF.Check
 		website_search_field: DF.Data | None
 	# end: auto-generated types
+
+	def before_insert(self):
+		if not self.istable and not self.permissions:
+			self.append(
+				"permissions",
+				{
+					"role": "System Manager",
+					"read": 1,
+					"write": 1,
+					"create": 1,
+					"delete": 1,
+					"report": 1,
+					"export": 1,
+					"share": 1,
+					"print": 1,
+					"email": 1,
+					"submit": 1 if self.is_submittable else 0,
+				},
+			)
 
 	def validate(self):
 		"""Validate DocType before saving.
@@ -212,7 +234,6 @@ class DocType(Document):
 			validate_permissions(self)
 
 		self.make_amendable()
-		self.make_repeatable()
 		self.validate_nestedset()
 		self.validate_child_table()
 		self.validate_website()
@@ -541,6 +562,8 @@ class DocType(Document):
 			print(f"\n\nThere was an issue while migrating the DocType: {self.name}\n")
 			raise e
 
+		if not self.flags.ignore_validate:
+			self.make_repeatable()
 		self.change_modified_of_parent()
 		make_module_and_roles(self)
 
@@ -958,7 +981,7 @@ class DocType(Document):
 			if not frappe.db.exists(
 				"Custom Field", {"fieldname": "auto_repeat", "dt": self.name}
 			) and not frappe.db.exists("DocField", {"fieldname": "auto_repeat", "parent": self.name}):
-				insert_after = self.fields[len(self.fields) - 1].fieldname
+				insert_after = self.fields[-1].fieldname if self.fields else None
 				df = dict(
 					fieldname="auto_repeat",
 					label="Auto Repeat",
@@ -1278,6 +1301,10 @@ def _test_connection_query(doctype, field, idx):
 	filters[field] = ""
 
 	try:
+		# SQLite treats unknown double-quoted identifiers as string literals, so an
+		# invalid link field can otherwise make this validation query appear valid.
+		if frappe.db.db_type == "sqlite" and field not in frappe.get_meta(doctype).get_valid_columns():
+			raise InvalidFieldNameError(field)
 		frappe.get_all(doctype, filters=filters, limit=1, distinct=True, ignore_ifnull=True)
 	except Exception as e:
 		frappe.clear_last_message()
@@ -1728,6 +1755,34 @@ def validate_fields(meta: Meta):
 		if getattr(docfield, "max_height", None) and (docfield.max_height[-2:] not in ("px", "em")):
 			frappe.throw(f"Max for {frappe.bold(docfield.fieldname)} height must be in px, em, rem")
 
+	@functools.cache
+	def get_islands_on_site():
+		from frappe.utils.island import get_ui_islands
+
+		return set(get_ui_islands())
+
+	def check_vue_component_options(docfield):
+		if (
+			docfield.fieldtype != "Vue Component"
+			or frappe.flags.in_patch
+			or frappe.flags.in_fixtures
+			or frappe.flags.in_install
+		):
+			return
+
+		if not docfield.options:
+			frappe.throw(
+				_("Options required for Vue Component field {0}").format(
+					frappe.bold(docfield.label or docfield.fieldname)
+				),
+				title=_("Missing Island"),
+			)
+		if docfield.options not in get_islands_on_site():
+			frappe.throw(
+				_('Island "{0}" is not on this site.').format(docfield.options),
+				title=_("Missing Island"),
+			)
+
 	def check_no_of_ratings(docfield):
 		if docfield.fieldtype == "Rating":
 			if docfield.options and (int(docfield.options) > 10 or int(docfield.options) < 3):
@@ -1810,6 +1865,7 @@ def validate_fields(meta: Meta):
 			check_child_table_option(d)
 			check_max_height(d)
 			check_no_of_ratings(d)
+			check_vue_component_options(d)
 
 	if not frappe.flags.in_migrate or in_ci:
 		check_fold(fields)

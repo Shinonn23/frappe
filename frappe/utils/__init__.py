@@ -19,10 +19,9 @@ from collections.abc import (
 )
 from email.header import decode_header, make_header
 from email.utils import formataddr, getaddresses, parseaddr
-from typing import Any, Generic, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypedDict
 
 import orjson
-from werkzeug.test import Client
 
 from frappe.deprecation_dumpster import (
 	get_gravatar,
@@ -35,7 +34,10 @@ from frappe.deprecation_dumpster import (
 
 # utility functions like cint, int, flt, etc.
 from frappe.utils.data import *
-from frappe.utils.html_utils import sanitize_html
+from frappe.utils.html_utils import has_html_tags, sanitize_html
+
+if TYPE_CHECKING:
+	from werkzeug.test import Client
 
 EMAIL_NAME_PATTERN = re.compile(r"[^A-Za-z0-9\u00C0-\u024F\/\_\' ]+")
 EMAIL_STRING_PATTERN = re.compile(r"([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)")
@@ -77,11 +79,67 @@ def get_fullname(user=None):
 
 
 def get_email_address(user=None):
-	"""get the email address of the user from User"""
+	"""Return the user's email, or None if the user doesn't exist.
+
+	An empty `user` means the session user, so pass an optional field as `user and get_email_address(user)`.
+	"""
 	if not user:
 		user = frappe.session.user
 
 	return frappe.db.get_value("User", user, "email")
+
+
+def get_user_display_id(user: str | None = None) -> str:
+	"""Return how to refer to a user, in text or in a record that names them (such as a comment's
+	author): their email, or the ID for Administrator, Guest and users that no longer exist.
+
+	An empty `user` means the session user, so pass an optional field as `user and get_user_display_id(user)`.
+	Not an address: use `get_mail_sender` for a sender, `get_email_addresses` for recipients and
+	`get_email_address` for an address to store.
+	"""
+	user = user or frappe.session.user
+	if user in frappe.STANDARD_USERS:
+		return user
+
+	return get_email_address(user) or user
+
+
+def get_email_addresses(users: Iterable[str | None], *, enabled: bool | None = True) -> set[str]:
+	"""Return the emails of the given users.
+
+	Not aligned with `users`: Guest, users that don't exist and users without an email are left out.
+	`enabled` limits them to enabled (True, the default) or disabled (False) users; None includes either.
+	"""
+	users = {user for user in users if user}
+	if not users:
+		return set()
+
+	filters = [["name", "in", users], ["name", "!=", "Guest"], ["email", "is", "set"]]
+	if enabled is not None:
+		filters.append(["enabled", "=", int(enabled)])
+
+	return set(frappe.get_all("User", filters=filters, pluck="email"))
+
+
+def get_user_by_email(
+	email: str | None, *, include_standard_users: bool = False, enabled: bool | None = None
+) -> str | None:
+	"""Return the ID of the user with this email, or None.
+
+	Administrator and Guest are left out unless `include_standard_users` is True.
+	`enabled` limits the match to enabled (True) or disabled (False) users; None matches either.
+	"""
+	if not email:
+		return None
+
+	filters = {"email": email.strip().lower()}
+	if not include_standard_users:
+		filters["name"] = ("not in", frappe.STANDARD_USERS)
+
+	if enabled is not None:
+		filters["enabled"] = int(enabled)
+
+	return frappe.db.get_value("User", filters)
 
 
 def get_formatted_email(user, mail=None):
@@ -103,6 +161,19 @@ def get_formatted_email(user, mail=None):
 		return cstr(make_header(decode_header(formataddr((fullname, mail)))))
 
 
+def get_mail_sender(user: str | None = None) -> str | None:
+	"""Return the From address for mail a user (by default, the session user) sends, as
+	`John Doe <johndoe@example.com>`.
+
+	None for Administrator and Guest, so that the mail goes from the default outgoing email account.
+	"""
+	user = user or frappe.session.user
+	if user in frappe.STANDARD_USERS:
+		return None
+
+	return get_formatted_email(user) or None
+
+
 def extract_email_id(email: str) -> str:
 	"""fetch only the email part of the Email Address"""
 	if not email:
@@ -110,10 +181,15 @@ def extract_email_id(email: str) -> str:
 	return cstr(parse_addr(email)[1])
 
 
-def validate_phone_number_with_country_code(phone_number: str, fieldname: str) -> None:
+def validate_phone_number_with_country_code(
+	phone_number: str, fieldname: str | None = None, label: str | None = None
+) -> None:
 	from phonenumbers import NumberParseException, is_valid_number, parse
 
 	from frappe import _
+
+	if not (fieldname or label):
+		raise TypeError("validate_phone_number_with_country_code() requires a fieldname or label")
 
 	if not phone_number:
 		return
@@ -131,7 +207,7 @@ def validate_phone_number_with_country_code(phone_number: str, fieldname: str) -
 	finally:
 		if not valid_number:
 			frappe.throw(
-				error_message.format(frappe.bold(phone_number), frappe.bold(fieldname)),
+				error_message.format(frappe.bold(phone_number), frappe.bold(label or fieldname)),
 				title=error_title,
 				exc=frappe.InvalidPhoneNumberError,
 			)
@@ -597,8 +673,10 @@ def touch_file(path):
 	return path
 
 
-def get_test_client(use_cookies=True) -> Client:
+def get_test_client(use_cookies=True) -> "Client":
 	"""Return an test instance of the Frappe WSGI."""
+	from werkzeug.test import Client
+
 	from frappe.app import application
 
 	return Client(application, use_cookies=use_cookies)
@@ -727,7 +805,11 @@ def get_request_session(max_retries=5, max_redirects=DEFAULT_MAX_REDIRECTS, adap
 
 
 def markdown(text, sanitize=True, linkify=True):
-	html = text if is_html(text) else frappe.utils.md_to_html(text)
+	html = (
+		text
+		if is_html(text) and ("<!-- markdown -->" not in text or has_html_tags(text))
+		else frappe.utils.md_to_html(text)
+	)
 
 	if sanitize:
 		html = html.replace("<!-- markdown -->", "")

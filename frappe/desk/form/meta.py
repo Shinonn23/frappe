@@ -4,7 +4,6 @@ import os
 
 import frappe
 from frappe import _
-from frappe.bundler import scrub_html_template
 from frappe.model.meta import Meta
 from frappe.model.utils import render_include
 from frappe.modules import get_module_path, load_doctype_module, scrub
@@ -127,6 +126,9 @@ class FormMeta(Meta):
 	def add_html_templates(self, path):
 		if self.custom:
 			return
+
+		from frappe.bundler import scrub_html_template
+
 		templates = dict()
 		for fname in os.listdir(path):
 			if fname.endswith(".html"):
@@ -205,6 +207,13 @@ class FormMeta(Meta):
 			as_dict=1,
 			update={"doctype": ":Print Format"},
 		)
+		roles = frappe.get_all(
+			"Has Role",
+			filters={"parenttype": "Print Format", "parent": ("in", [pf.name for pf in print_formats])},
+			fields=["parent", "role"],
+		)
+		for pf in print_formats:
+			pf["__roles"] = [row.role for row in roles if row.parent == pf.name]
 
 		self.set("__print_formats", print_formats)
 

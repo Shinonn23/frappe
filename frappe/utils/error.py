@@ -1,9 +1,8 @@
 # Copyright (c) 2015, Maxwell Morais and contributors
 # License: MIT. See LICENSE
 
-import functools
 import hashlib
-import inspect
+import os
 import re
 import sys
 import traceback as traceback_module
@@ -12,17 +11,11 @@ from contextlib import suppress
 from typing import TYPE_CHECKING
 
 import frappe
+from frappe.deprecation_dumpster import get_default_args, raise_error_on_no_output
 from frappe.monitor import add_data_to_monitor
 
 if TYPE_CHECKING:
 	from frappe.core.doctype.error_log.error_log import ErrorLog
-
-EXCLUDE_EXCEPTIONS = (
-	frappe.AuthenticationError,
-	frappe.CSRFTokenError,  # CSRF covers OAuth too
-	frappe.SecurityException,
-	frappe.InReadOnlyMode,
-)
 
 LDAP_BASE_EXCEPTION = "LDAPException"
 
@@ -51,7 +44,6 @@ def log_error(
 ) -> "ErrorLog":
 	"""Log error to Error Log"""
 	from frappe.monitor import get_trace_id
-	from frappe.utils.sentry import capture_exception
 
 	# Parameter ALERT:
 	# the title and message may be swapped
@@ -92,13 +84,16 @@ def log_error(
 		fingerprint=fingerprint,
 	)
 
-	if frappe.flags.read_only or defer_insert:
+	if frappe.flags.read_only or defer_insert or frappe.db.in_read_only_transaction:
 		error_log.deferred_insert()
 	else:
 		error_log.insert(ignore_permissions=True)
 
 	# Capture exception data if telemetry is enabled
-	capture_exception(message=f"{title}\n{traceback}")
+	if os.getenv("FRAPPE_SENTRY_DSN"):
+		from frappe.utils.sentry import capture_exception
+
+		capture_exception(message=f"{title}\n{traceback}")
 
 	return error_log
 
@@ -166,7 +161,7 @@ def get_error_metadata() -> str:
 
 
 def log_error_snapshot(exception: Exception):
-	if isinstance(exception, EXCLUDE_EXCEPTIONS) or _is_ldap_exception(exception):
+	if getattr(exception, "skip_error_log", False) or _is_ldap_exception(exception):
 		return
 
 	logger = frappe.logger(with_more_info=True)
@@ -177,60 +172,6 @@ def log_error_snapshot(exception: Exception):
 		add_data_to_monitor(exception=exception.__class__.__name__)
 	except Exception as e:
 		logger.error(f"Could not take error snapshot: {e}", exc_info=True)
-
-
-def get_default_args(func):
-	"""Get default arguments of a function from its signature."""
-	signature = inspect.signature(func)
-	return {k: v.default for k, v in signature.parameters.items() if v.default is not inspect.Parameter.empty}
-
-
-def raise_error_on_no_output(error_message, error_type=None, keep_quiet=None):
-	"""Decorate any function to throw error incase of missing output.
-
-	:param error_message: error message to raise
-	:param error_type: type of error to raise
-	:param keep_quiet: control error raising with external factor.
-	:type error_message: str
-	:type error_type: Exception Class
-	:type keep_quiet: function
-
-	---
-	Example:
-
-	```py
-	@raise_error_on_no_output("Ingredients are missing")
-	def get_ingredients(_raise_error=1):
-	    return
-
-
-	# this will raise an Exception with message "Ingredients are missing"
-	ingredients = get_ingredients()
-	```
-
-	---
-
-	TODO: Remove keep_quiet flag after testing and fixing sendmail flow.
-	"""
-
-	def decorator_raise_error_on_no_output(func):
-		@functools.wraps(func)
-		def wrapper_raise_error_on_no_output(*args, **kwargs):
-			response = func(*args, **kwargs)
-			if callable(keep_quiet) and keep_quiet():
-				return response
-
-			default_kwargs = get_default_args(func)
-			default_raise_error = default_kwargs.get("_raise_error")
-			raise_error = kwargs.get("_raise_error") if "_raise_error" in kwargs else default_raise_error
-
-			if (not response) and raise_error:
-				frappe.throw(error_message, error_type or Exception)
-			return response
-
-		return wrapper_raise_error_on_no_output
-
-	return decorator_raise_error_on_no_output
 
 
 def guess_exception_source(exception: str) -> str | None:

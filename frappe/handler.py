@@ -19,7 +19,6 @@ from frappe.permissions import check_doctype_permission
 from frappe.utils import cint, get_files_path
 from frappe.utils.csvutils import build_csv_response
 from frappe.utils.deprecations import deprecated
-from frappe.utils.image import optimize_image
 from frappe.utils.response import build_response
 
 if TYPE_CHECKING:
@@ -41,6 +40,9 @@ ALLOWED_MIMETYPES = (
 	"video/quicktime",
 	"video/mp4",
 	"text/csv",
+	"audio/mp4",
+	"audio/webm",
+	"audio/ogg",
 )
 
 
@@ -126,7 +128,7 @@ def web_logout():
 	)
 
 
-@frappe.whitelist(allow_guest=True, methods=["POST"])
+@frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
 def upload_file():
 	from frappe.integrations.doctype.google_cloud_storage_settings.cutover_lock import register_writer
 
@@ -249,6 +251,8 @@ def upload_file():
 			temp_path.unlink()
 		content_type = guess_type(filename)[0]
 		if optimize and content_type and content_type.startswith("image/"):
+			from frappe.utils.image import optimize_image
+
 			args = {"content": content, "content_type": content_type}
 			if frappe.form_dict.max_width:
 				args["max_width"] = int(frappe.form_dict.max_width)
@@ -356,7 +360,11 @@ def run_doc_method(method, docs=None, dt=None, dn=None, arg=None, args=None):
 
 	else:
 		docs = frappe.parse_json(docs)
-		doc = frappe.get_doc(docs, check_permission=True)
+		doc = frappe.get_doc(docs)
+		if not doc.is_new() or doc.meta.issingle or frappe.db.exists(doc.doctype, doc.name):
+			frappe.has_permission(doc.doctype, "read", doc.name, throw=True)
+		else:
+			doc.check_permission("read")
 		doc._original_modified = doc.modified
 		doc.check_if_latest()
 

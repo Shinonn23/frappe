@@ -14,6 +14,7 @@ class TestObjectStorage(unittest.TestCase):
 		db = MagicMock()
 		db._conn = connection
 		db._disable_transaction_control = False
+		db.in_read_only_transaction = False
 		db._gcs_rollback_failed = False
 		db.before_commit = CallbackManager()
 		db.before_rollback = CallbackManager()
@@ -280,6 +281,7 @@ class TestFileStorage(unittest.TestCase):
 		db = MagicMock()
 		db._gcs_savepoints = ["before_edit"]
 		db._gcs_overwrite_history = []
+		db.exists.return_value = False
 		with patch.object(frappe, "db", db), patch.object(frappe, "get_value", return_value=None), patch(
 			"frappe.core.doctype.file.file.call_hook_method"
 		), patch.object(storage, "read_versioned", return_value=(b"old", 11)):
@@ -314,6 +316,36 @@ class TestFileStorage(unittest.TestCase):
 		db.after_rollback.add.call_args.args[0]()
 		delete.assert_called_once_with("/private/files/a.txt", if_generation_match=42)
 		file.save_file_on_filesystem.assert_not_called()
+
+	@patch.object(storage, "write", return_value=42)
+	@patch.object(storage, "read_versioned")
+	@patch.object(storage, "enabled", return_value=True)
+	def test_overwriting_shared_file_creates_a_separate_bucket_object(self, enabled, read_versioned, write):
+		import frappe
+		from frappe.core.doctype.file.file import File
+
+		file = MagicMock()
+		file.name = "file-row"
+		file.is_remote_file = False
+		file.flags = frappe._dict(new_file=True)
+		file._content = b"contents"
+		file.file_name = "a.txt"
+		file.file_url = "/private/files/a.txt"
+		file.is_private = 1
+		db = MagicMock()
+		db.exists.return_value = True
+		with (
+			patch.object(frappe, "db", db),
+			patch("frappe.core.doctype.file.file.generate_file_name", return_value="a-copy.txt"),
+			patch("frappe.core.doctype.file.file.call_hook_method"),
+		):
+			result = File.save_file(file, overwrite=True)
+
+		self.assertEqual(result["file_url"], "/private/files/a-copy.txt")
+		read_versioned.assert_not_called()
+		write.assert_called_once_with(
+			"/private/files/a-copy.txt", b"contents", content_type="text/plain", if_generation_match=0
+		)
 
 	@patch.object(storage, "write")
 	@patch.object(storage, "enabled", return_value=True)
@@ -994,7 +1026,7 @@ class TestFrameworkConsumers(unittest.TestCase):
 		generator._chromium_process.poll.return_value = 127
 		generator._devtools_url = None
 		generator.START_TIMEOUT = 60
-		with self.assertRaisesRegex(RuntimeError, "Chromium exited"):
+		with patch.object(generator, "_signal_chromium"), self.assertRaisesRegex(RuntimeError, "Chromium exited"):
 			generator._set_devtools_url()
 		generator._chromium_process.stderr.readline.assert_called_once()
 
@@ -1010,7 +1042,12 @@ class TestFrameworkConsumers(unittest.TestCase):
 		generator._chromium_process = MagicMock()
 		generator._browsers = []
 		try:
-			with patch.object(generator, "_start_chromium_process") as start, patch.object(frappe, "log"):
+			with (
+				patch.object(generator, "_start_chromium_process") as start,
+				patch.object(generator, "_signal_chromium"),
+				patch.object(generator, "_reap_orphaned_chromium"),
+				patch.object(frappe, "log"),
+			):
 				generator.start_chromium_process()
 				root = Path(generator._memory_workspace.name)
 				args = start.call_args.args[0]

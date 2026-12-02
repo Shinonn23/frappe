@@ -52,6 +52,7 @@ global_cache_keys = (
 	"information_schema:counts",
 	"db_tables",
 	"server_script_autocompletion_items",
+	"flow_enabled",
 	*doctype_map_keys,
 )
 
@@ -79,7 +80,6 @@ doctype_cache_keys = (
 	"last_modified",
 	"linked_doctypes",
 	"workflow",
-	"data_import_column_header_map",
 )
 
 wildcard_keys = (

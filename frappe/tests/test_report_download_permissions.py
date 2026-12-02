@@ -214,16 +214,26 @@ class TestDashboardCachePermissions(TestCase):
 				self.assertEqual(self.get(chart_name=self.chart.name), {"values": [3]})
 		self.cache.get_value.assert_not_called()
 
-	def test_heatmap_uses_permission_checked_list_query_with_parent(self):
-		chart = frappe._dict(chart_type="Sum", document_type="Order Item", parent_document_type="Order",
-			based_on="creation", value_based_on="qty")
+	def test_heatmap_uses_permission_checked_query_with_parent(self):
+		from frappe.query_builder.builder import MariaDB
+
+		chart = frappe._dict(
+			chart_type="Sum", document_type="Order Item", parent_document_type="Order",
+			based_on="creation", value_based_on="qty",
+		)
+		query = Mock()
+		query.groupby.return_value = query
+		query.orderby.return_value = query
+		query.run.return_value = [(100, 3)]
+		get_query = Mock(return_value=query)
 		with (
-			patch.object(frappe, "db", SimpleNamespace(db_type="mariadb")),
-			patch.object(frappe, "get_list", return_value=[(100, 3)]) as get_list,
-			patch.object(frappe, "get_all") as get_all,
+			patch.object(frappe, "conf", frappe._dict(db_type="mariadb")),
+			patch.object(frappe, "qb", SimpleNamespace(DocType=MariaDB.DocType, get_query=get_query)),
 		):
 			result = dashboard_chart.get_heatmap_chart_config(chart, [], 2026)
+
 		self.assertEqual(result["dataPoints"], {100: 3})
-		get_list.assert_called_once()
-		self.assertEqual(get_list.call_args.kwargs["parent_doctype"], "Order")
-		get_all.assert_not_called()
+		get_query.assert_called_once()
+		self.assertFalse(get_query.call_args.kwargs["ignore_permissions"])
+		self.assertEqual(get_query.call_args.kwargs["parent_doctype"], "Order")
+		query.run.assert_called_once_with(as_list=True)

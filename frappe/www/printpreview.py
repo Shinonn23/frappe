@@ -6,6 +6,7 @@ def get_context(context):
 	from frappe.printing.doctype.print_format.classic_converter import uses_legacy_weasyprint
 	from frappe.utils.jinja_globals import is_rtl
 	from frappe.www.printview import (
+		get_print_filename,
 		get_print_style,
 		get_rendered_template,
 		resolve_print_format,
@@ -27,7 +28,9 @@ def get_context(context):
 	elif is_beta:
 		from frappe.utils.print_format_generator import get_html
 
-		context.body = get_html(doctype, docname, pf, letterhead, settings=settings)
+		context.body = get_html(
+			doctype, docname, pf, letterhead, settings=settings, print_filename=get_print_filename(doc)
+		)
 	else:
 		# Jinja formats render through the legacy pipeline, wrapped in the same
 		# page shell /printview uses — PrintFormat.get_html is the beta generator
@@ -47,6 +50,7 @@ def get_context(context):
 				"lang": frappe.local.lang,
 				"layout_direction": "rtl" if is_rtl() else "ltr",
 				"title": doc.get_title() or doc.name,
+				"print_filename": get_print_filename(doc),
 				"comment": None,
 			},
 		)

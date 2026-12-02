@@ -5,9 +5,8 @@ from typing import Protocol, runtime_checkable
 
 import frappe
 from frappe import _
-from frappe.model.base_document import get_controller
-from frappe.model.document import Document
-from frappe.utils import cint
+from frappe.model.document import Document, get_controller
+from frappe.utils import add_days, cint, now_datetime
 from frappe.utils.caching import site_cache
 
 
@@ -164,7 +163,9 @@ def clear_log_table(doctype, days=90):
 	backup = f"{original} backup_table"
 
 	try:
-		if frappe.db.db_type == "postgres":
+		if frappe.db.db_type == "sqlite":
+			frappe.db.delete(doctype, {"creation": ("<=", add_days(now_datetime(), -cint(days)))})
+		elif frappe.db.db_type == "postgres":
 			frappe.db.sql_ddl(f'CREATE TABLE "{temporary}" (LIKE "{original}" INCLUDING ALL)')
 
 			frappe.db.sql(
@@ -189,5 +190,7 @@ def clear_log_table(doctype, days=90):
 		frappe.db.sql_ddl(f"DROP TABLE IF EXISTS `{temporary}`")
 		raise
 	else:
-		frappe.db.sql_ddl(f"DROP TABLE `{backup}`")
-		frappe.db.commit()
+		if frappe.db.db_type != "sqlite":
+			frappe.db.sql_ddl(f"DROP TABLE `{backup}`")
+		# Each cleanup is a durable unit of progress and releases locks before the next log table.
+		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit

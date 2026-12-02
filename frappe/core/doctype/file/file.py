@@ -4,12 +4,13 @@
 import io
 import mimetypes
 import os
+import posixpath
 import re
 import shutil
 import zipfile
 from urllib.parse import quote, unquote
 
-from PIL import Image, ImageFile, ImageOps
+import filetype
 
 import frappe
 from frappe import _
@@ -26,6 +27,7 @@ from frappe.permissions import SYSTEM_USER_ROLE, get_doctypes_with_read, get_rol
 from frappe.utils import (
 	call_hook_method,
 	cint,
+	cstr,
 	get_files_path,
 	get_hook_method,
 	get_table_name,
@@ -33,8 +35,6 @@ from frappe.utils import (
 )
 from frappe.utils.file_manager import is_safe_path
 from frappe.utils.html_utils import escape_html
-from frappe.utils.image import optimize_image, strip_exif_data
-from frappe.utils.pdf import pdf_contains_js
 
 from .exceptions import (
 	AttachmentLimitReached,
@@ -45,8 +45,6 @@ from .exceptions import (
 from .utils import *
 
 exclude_from_linked_with = True
-
-ImageFile.LOAD_TRUNCATED_IMAGES = True  # nosemgrep
 
 URL_PREFIXES = ("http://", "https://", "/api/method/")
 FILE_ENCODING_OPTIONS = ("utf-8-sig", "utf-8", "windows-1250", "windows-1252")
@@ -116,6 +114,7 @@ class File(Document):
 			self.attached_to_field = None
 		# Ensure correct formatting and type
 		self.file_url = unquote(self.file_url) if self.file_url else ""
+		self.normalize_file_url()
 
 		self.set_folder_name()
 		self.set_is_private()
@@ -185,6 +184,10 @@ class File(Document):
 		attachment.flags.copy_from_existing_file = True
 		return attachment.insert(ignore_permissions=ignore_permissions)
 
+	def before_validate(self):
+		# here, not in validate(): a File subclass may skip super().validate()
+		self.validate_attachment_change()
+
 	def validate(self):
 		register_writer()
 		if self.is_folder:
@@ -205,6 +208,10 @@ class File(Document):
 						register_object(previous.get(field))
 					register_object(self.get(field))
 
+		# must run before handle_is_private_changed, which legitimately rewrites file_url
+		if not self.is_new() and self.has_value_changed("file_url"):
+			self.validate_private_file_access()
+
 		# when dict is passed to get_doc for creation of new_doc, is_new returns None
 		# this case is handled inside handle_is_private_changed
 		if not self.is_new() and self.has_value_changed("is_private"):
@@ -214,6 +221,22 @@ class File(Document):
 		self.validate_file_url()
 		self.validate_file_on_disk()
 		self.file_size = frappe.form_dict.file_size or self.file_size
+
+	def validate_attachment_change(self):
+		"""Apply the stored row's permission and protection before its document or content changes."""
+		doc_before_save = self.get_doc_before_save()
+		if not doc_before_save or self.flags.ignore_permissions or frappe.flags.in_install:
+			return
+
+		is_moved = any(
+			cstr(self.get(fieldname)) != cstr(doc_before_save.get(fieldname))
+			for fieldname in ("attached_to_doctype", "attached_to_name")
+		)
+		if is_moved:
+			doc_before_save.check_permission("write")
+
+		if is_moved or self.has_value_changed("file_url"):
+			doc_before_save.validate_protected_file()
 
 	def validate_attachment_references(self):
 		if not self.attached_to_doctype:
@@ -244,6 +267,29 @@ class File(Document):
 			except PermissionError:
 				frappe.throw(_("Only System Managers can make this file public."))
 
+	def normalize_file_url(self):
+		"""Collapse `.` and `//` segments in a local file URL; reject `..`.
+
+		The private-file access check matches `file_url` literally, but the path is
+		resolved on disk after normalization. Without this, `/private/files/./secret.pdf`
+		slips past the check as a new URL while still reading `secret.pdf` from disk.
+		Pinning every row to the canonical URL keeps the two views in step.
+		"""
+		if not self.file_url or self.is_remote_file:
+			return
+
+		if ".." in self.file_url.split("/"):
+			frappe.throw(_("The File URL you've entered is incorrect"), title=_("Invalid File URL"))
+
+		for prefix in ("/private/files/", "/files/"):
+			if not self.file_url.startswith(prefix):
+				continue
+			name = posixpath.normpath("/" + self.file_url[len(prefix) :].lstrip("/")).lstrip("/")
+			if not name or name == ".":
+				frappe.throw(_("The File URL you've entered is incorrect"), title=_("Invalid File URL"))
+			self.file_url = prefix + name
+			return
+
 	def validate_private_file_access(self):
 		"""Validate that the user has permission to access an existing private file."""
 		if not self.file_url:
@@ -255,7 +301,7 @@ class File(Document):
 			fields=["name", "owner", "is_private", "file_url"],
 			limit_page_length=0,
 		)
-		private_files = [file for file in existing_files if file.file_url == self.file_url and file.is_private]
+		private_files = [file for file in existing_files if file.file_url == self.file_url and file.is_private and file.name != self.name]
 		if not private_files:
 			if (
 				self.file_url.startswith("/private/files/") and gcs_storage.enabled()
@@ -289,7 +335,9 @@ class File(Document):
 				register_object(entry.file_url)
 				frappe.db.delete("GCS Private Thumbnail", {"file_url": entry.file_url, "source_file": self.name})
 				gcs_storage.cleanup_unreferenced_after_commit(entry.file_url, entry.generation)
-		self._delete_file_on_disk()
+			self._delete_file_on_disk()
+		else:
+			frappe.db.after_commit.add(self._delete_file_on_disk)
 		if not self.is_folder:
 			self.add_comment_in_reference_doc("Attachment Removed", self.file_name)
 
@@ -599,6 +647,8 @@ class File(Document):
 			)
 
 	def check_content(self):
+		from frappe.utils.pdf import pdf_contains_js
+
 		if self.file_type == "PDF" and self._content and pdf_contains_js(self._content):
 			frappe.throw(_("This PDF cannot be uploaded as it contains unsafe content."))
 
@@ -668,6 +718,8 @@ class File(Document):
 		crop: bool = False,
 	) -> str:
 		from requests.exceptions import HTTPError, SSLError
+
+		from frappe.utils.image import Image, ImageOps
 
 		register_writer()
 
@@ -744,6 +796,13 @@ class File(Document):
 			ref_doc = frappe.get_doc(self.attached_to_doctype, self.attached_to_name)
 		except DoesNotExistError:
 			return
+		except ImportError:
+			if (
+				frappe.db.exists("DocType", self.attached_to_doctype)
+				and frappe.get_meta(self.attached_to_doctype).protect_attached_files
+			):
+				raise
+			return
 
 		if ref_doc.docstatus == 0:
 			# If the document is not submitted yet, users can correct wrong attachments
@@ -757,7 +816,7 @@ class File(Document):
 			return
 
 		frappe.throw(
-			msg=_("This file is attached to a protected document and cannot be deleted."),
+			msg=_("This file is attached to a protected document and cannot be changed or deleted."),
 			title=_("Protected File"),
 		)
 
@@ -780,7 +839,7 @@ class File(Document):
 
 	def unzip(self) -> list["File"]:
 		"""Unzip current file and replace it by its children"""
-		from frappe.core.api.file import get_max_extract_size
+		from frappe.core.api.file import get_max_extract_members, get_max_extract_size
 
 		if not self.file_url.endswith(".zip"):
 			frappe.throw(_("{0} is not a zip file").format(self.file_name))
@@ -800,6 +859,13 @@ class File(Document):
 				if not (file.is_dir() or file.filename.startswith("__MACOSX/"))
 				and not os.path.basename(file.filename).startswith(".")
 			]
+
+			if len(members) > get_max_extract_members():
+				frappe.throw(
+					_("Zip file contains more than the maximum allowed {0} files").format(
+						get_max_extract_members()
+					)
+				)
 
 			# Reject on declared (central directory) sizes before reading any member,
 			# so a small, highly compressible archive can't force large reads/writes.
@@ -874,7 +940,7 @@ class File(Document):
 		else:
 			with open(self.get_full_path(), mode="rb") as f:
 				self._content = f.read()
-		if not self._content.startswith(OLE_FILE_SIGNATURE):
+		if not filetype.guess(self._content) and not self._content.startswith(OLE_FILE_SIGNATURE):
 			for encoding in encodings:
 				try:
 					self._content = self._content.decode(encoding)
@@ -972,13 +1038,15 @@ class File(Document):
 			and self.content_type == "image/jpeg"
 			and frappe.get_system_settings("strip_exif_metadata_from_uploaded_images")
 		):
+			from frappe.utils.image import strip_exif_data
+
 			self._content = strip_exif_data(self._content, self.content_type)
 
 		self.file_size = self.check_max_file_size()
 		self.content_hash = get_content_hash(self._content)
 
 		# check if a file exists with the same content hash and is also in the same folder (public or private)
-		if not ignore_existing_file_check:
+		if not ignore_existing_file_check and not overwrite:
 			duplicate_file = frappe.get_value(
 				"File",
 				{"content_hash": self.content_hash, "is_private": self.is_private},
@@ -999,15 +1067,26 @@ class File(Document):
 				file_exists = True
 
 		if not file_exists:
-			if not overwrite:
+			use_gcs = gcs_storage.enabled()
+			if use_gcs and overwrite and self.file_url:
+				register_object(self.file_url)
+
+			# rewrite in place only the file this record alone points to; file_name can differ from file_url
+			in_place = (
+				overwrite
+				and self.file_url
+				and not frappe.db.exists("File", {"file_url": self.file_url, "name": ("!=", self.name)})
+			)
+			if not in_place:
+				self.flags.pop("original_content", None)
 				self.file_name = generate_file_name(
 					name=self.file_name,
 					suffix=self.content_hash[-6:],
 					is_private=self.is_private,
 				)
 			call_hook_method("before_write_file", file_size=self.file_size)
-			if gcs_storage.enabled():
-				if not self.file_url:
+			if use_gcs:
+				if not in_place:
 					root = "/private/files/" if self.is_private else "/files/"
 					self.file_url = root + get_safe_file_name(self.file_name)
 				content = self._content.encode() if isinstance(self._content, str) else self._content
@@ -1015,12 +1094,12 @@ class File(Document):
 				self.check_content()
 				file_url = self.file_url
 				register_object(file_url)
-				original_content, original_generation = gcs_storage.read_versioned(file_url) if overwrite else (None, 0)
+				original_content, original_generation = gcs_storage.read_versioned(file_url) if in_place else (None, 0)
 				generation = gcs_storage.write(
 					file_url, content, content_type=self.content_type,
 					if_generation_match=original_generation,
 				)
-				if overwrite:
+				if in_place:
 					gcs_storage.restore_on_rollback(file_url, original_content, generation)
 				else:
 					self.flags.gcs_written = True
@@ -1034,6 +1113,9 @@ class File(Document):
 			write_file_method = get_hook_method("write_file")
 			if write_file_method:
 				return write_file_method(self)
+			if in_place:
+				self.write_file()
+				return {"file_name": self.file_name, "file_url": self.file_url}
 			return self.save_file_on_filesystem()
 
 	def save_file_on_filesystem(self):
@@ -1133,6 +1215,7 @@ class File(Document):
 
 	@frappe.whitelist()
 	def optimize_file(self):
+		frappe.has_permission(self.doctype, "write", self.name, throw=True)
 		if self.is_folder:
 			raise TypeError("Folders cannot be optimized")
 
@@ -1147,6 +1230,8 @@ class File(Document):
 
 		if is_svg:
 			raise TypeError("Optimization of SVG images is not supported")
+
+		from frappe.utils.image import optimize_image
 
 		original_content = self.get_content()
 		optimized_content = optimize_image(
@@ -1173,17 +1258,22 @@ class File(Document):
 
 	@staticmethod
 	def zip_files(files):
+		requested, added = set(), set()
 		zip_file = io.BytesIO()
 		zf = zipfile.ZipFile(zip_file, "w", zipfile.ZIP_DEFLATED)
 		for _file in files:
 			if isinstance(_file, str):
+				if _file in requested:
+					continue
+				requested.add(_file)
 				_file = frappe.get_doc("File", _file)
 			if not isinstance(_file, File):
 				continue
-			if _file.is_folder:
+			if _file.is_folder or _file.name in added:
 				continue
 			if not has_permission(_file, "read"):
 				continue
+			added.add(_file.name)
 			zf.writestr(_file.file_name, _file.get_content())
 		zf.close()
 		return zip_file.getvalue()

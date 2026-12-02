@@ -53,7 +53,7 @@ class SubmissionQueue(Document):
 		table = frappe.qb.DocType("Submission Queue")
 		frappe.db.delete(table, filters=(table.creation < (Now() - Interval(days=days))))
 
-	def insert(self, to_be_queued_doc: Document, action: str, timeout: int = 600):
+	def insert(self, to_be_queued_doc: Document, action: str, timeout: int | None = None):
 		self.status = "Queued"
 		self.to_be_queued_doc = to_be_queued_doc
 		self.action_for_queuing = action
@@ -80,7 +80,9 @@ class SubmissionQueue(Document):
 			"background_submission",
 			to_be_queued_doc=self.queued_doc,
 			action_for_queuing=self.action_for_queuing,
-			timeout=self.timeout_for_queuing,
+			timeout=self.timeout_for_queuing if self.timeout_for_queuing is not None else (
+				frappe.get_system_settings("submission_queue_timeout") or 600
+			),
 			enqueue_after_commit=True,
 		)
 
@@ -164,14 +166,14 @@ class SubmissionQueue(Document):
 		frappe.msgprint(_("Document Unlocked"))
 
 
-def queue_submission(doc: Document, action: str, alert: bool = True, timeout: int = 600):
+def queue_submission(doc: Document, action: str, alert: bool = True, timeout: int | None = None):
 	if existing_queue := frappe.db.get_value(
 		"Submission Queue", {"ref_doctype": doc.doctype, "ref_docname": doc.name, "status": "Queued"}
 	):
 		frappe.msgprint(
-			_(
-				"This document has already been queued for submission. You can track the progress over {0}."
-			).format(f"<a href='/desk/submission-queue/{existing_queue}'><b>here</b></a>"),
+			_("This document has already been queued for {0}. You can track the progress over {1}.").format(
+				action, f"<a href='/desk/submission-queue/{existing_queue}'><b>here</b></a>"
+			),
 			indicator="orange",
 			alert=True,
 		)
@@ -184,8 +186,8 @@ def queue_submission(doc: Document, action: str, alert: bool = True, timeout: in
 
 	if alert:
 		frappe.msgprint(
-			_("Queued for Submission. You can track the progress over {0}.").format(
-				f"<a href='/desk/submission-queue/{queue.name}'><b>here</b></a>"
+			_("Queued for {0}. You can track the progress over {1}.").format(
+				action, f"<a href='/desk/submission-queue/{queue.name}'><b>here</b></a>"
 			),
 			indicator="green",
 			alert=True,
@@ -194,6 +196,8 @@ def queue_submission(doc: Document, action: str, alert: bool = True, timeout: in
 
 @frappe.whitelist()
 def get_latest_submissions(doctype: str, docname: str | int):
+	frappe.has_permission(doctype, "read", doc=docname, throw=True)
+
 	# NOTE: not used creation as orderby intentianlly as we have used update_modified=False everywhere
 	# hence assuming modified will be equal to creation for submission queue documents
 

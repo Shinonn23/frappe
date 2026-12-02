@@ -37,6 +37,8 @@ frappe.views.CommunicationComposer = class {
 			size: "large",
 			minimizable: true,
 			keep_open: true,
+			// on a phone a focused To field opens its suggestions and the keyboard over the mail
+			no_focus: frappe.is_mobile(),
 		});
 
 		$(this.dialog.$wrapper.find(".form-section").get(0)).addClass("to_section");
@@ -1093,6 +1095,10 @@ frappe.views.CommunicationComposer = class {
 		$more.remove();
 	}
 
+	is_own_email(sender) {
+		return [cstr(sender), frappe.session.user_email].includes(this.last_email.sender);
+	}
+
 	setup_recipients_if_reply() {
 		if (!this.is_a_reply || !this.last_email) return;
 		let sender = this.dialog.get_value("sender");
@@ -1103,7 +1109,7 @@ frappe.views.CommunicationComposer = class {
 			bcc: this.dialog.fields_dict.bcc,
 		};
 		// If same user replies to their own email, set recipients to last email recipients
-		if (this.last_email.sender == sender) {
+		if (this.is_own_email(sender)) {
 			fields.recipients.set_value(this.as_recipient_list(this.last_email.recipients));
 			if (this.reply_all) {
 				fields.cc.set_value(this.as_recipient_list(this.last_email.cc));
@@ -1136,7 +1142,7 @@ frappe.views.CommunicationComposer = class {
 		if (!this.forward && !this.recipients && this.last_email) {
 			this.recipients = this.last_email.sender;
 			// If same user replies to their own email, set recipients to last email recipients
-			if (this.last_email.sender == this.sender) {
+			if (this.is_own_email(this.sender)) {
 				this.recipients = this.last_email.recipients;
 			}
 
@@ -1284,6 +1290,8 @@ frappe.views.CommunicationComposer = class {
 			}
 		}
 
+		if (this.print_format) delete last_edited.select_print_format;
+		if (this.letter_head != null) delete last_edited.select_letter_head;
 		await this.dialog.set_values(last_edited);
 		this.content_set = true;
 	}
@@ -1408,7 +1416,7 @@ frappe.views.CommunicationComposer = class {
 			$(fields.select_print_format.input)
 				.empty()
 				.add_options(print_formats)
-				.val(print_formats[0]);
+				.val(this.print_format || print_formats[0]);
 			this.set_default_letterhead();
 		} else {
 			$(fields.attach_document_print.wrapper).toggle(false);
@@ -1418,8 +1426,11 @@ frappe.views.CommunicationComposer = class {
 
 	set_default_letterhead() {
 		const fields = this.dialog.fields_dict;
-		if (this.frm.doc?.letter_head) {
-			this.dialog.set_value("select_letter_head", this.frm.doc.letter_head);
+		const letter_head = this.letter_head ?? this.frm.doc?.letter_head;
+		if (letter_head || this.letter_head === "") {
+			this.dialog
+				.set_value("select_letter_head", letter_head)
+				.then(() => this.render_print_card_meta());
 			return;
 		}
 		frappe.db
@@ -1713,6 +1724,7 @@ frappe.views.CommunicationComposer = class {
 			return;
 		}
 
+		const same_print_format = print_format && print_format === me.print_format;
 		return frappe.call({
 			method: "frappe.core.doctype.communication.email.make",
 			args: {
@@ -1732,10 +1744,15 @@ frappe.views.CommunicationComposer = class {
 				email_template: form_values.email_template,
 				attachments: selected_attachments,
 				read_receipt: form_values.send_read_receipt,
-				print_letterhead: me.is_print_letterhead_checked(),
+				print_letterhead: letterhead ? me.is_print_letterhead_checked() : 0,
 				letterhead: letterhead || null,
 				send_after: form_values.send_after ? form_values.send_after : null,
 				print_language: form_values.print_language,
+				print_style: same_print_format ? me.print_style : undefined,
+				print_settings:
+					same_print_format && me.print_settings
+						? JSON.stringify(me.print_settings)
+						: undefined,
 				raw_html: form_values.use_html,
 				in_reply_to: (this.is_a_reply && this.last_email?.name) || null,
 			},
