@@ -95,6 +95,7 @@ def get_context(context) -> PrintContext:
 		"print_format": print_format_name,
 		"letterhead": letterhead,
 		"no_letterhead": frappe.form_dict.no_letterhead,
+		"no_action_banner": frappe.form_dict.no_action_banner,
 		"pdf_generator": pdf_generator,
 		"style": frappe.form_dict.style,
 		"settings": frappe.as_json(settings, indent=None) if settings else None,

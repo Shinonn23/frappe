@@ -130,6 +130,7 @@ def get_print(
 		local.form_dict.no_letterhead = no_letterhead
 		local.form_dict.letterhead = letterhead
 		local.form_dict.settings = settings
+		local.form_dict.no_action_banner = as_pdf
 
 		pdf_options = pdf_options or {}
 		if password:
