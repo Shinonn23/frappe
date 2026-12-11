@@ -93,3 +93,126 @@ The opt-in `test_site_isolated` integration test creates a disposable Frappe
 site, MariaDB and Redis under `/dev/shm`, and uses a local GCS API stub. Run it
 from `sites` with `FRAPPE_GCS_TEST_SITE=1` and the bench Python interpreter. It
 does not require or contact a real bucket and does not use existing site data.
+
+## Scheduled off-site backups
+
+Keep the attachment bucket in **Google Cloud Storage Settings**. Its
+`<site-prefix>/public/` and `<site-prefix>/private/` objects are both private in
+GCS. Frappe controls when it serves them. Configure backup destinations
+separately in the site's `site_config.json`:
+
+```json
+{
+  "gcs_backup": {
+    "enabled": 1,
+    "hourly_bucket": "connectdiagnostics-erp-prod-db-hourly",
+    "daily_bucket": "connectdiagnostics-erp-prod-backup-daily",
+    "archive_bucket": "connectdiagnostics-erp-prod-backup-archive",
+    "passphrase_file": "/etc/frappe/backup-passphrase",
+    "scratch_dir": "/mnt/encrypted-backup-scratch"
+  }
+}
+```
+
+Create the three distinct buckets with Uniform bucket-level access and Public
+Access Prevention explicitly enforced. Use the following bucket policies:
+
+| Bucket | Schedule and contents | Lifecycle Delete age | Minimum retention, if required by policy |
+| --- | --- | --- | --- |
+| Hourly | Database dump at the top of each hour | 7 days | 7 days |
+| Daily | Complete recovery bundle, once per site calendar day | 30 days | 30 days |
+| Archive | First successful complete bundle each site calendar month | No automatic deletion | Set according to the archive policy |
+
+The policy uses 30 days for one month. GCS lifecycle deletion is asynchronous.
+Soft delete, when enabled, is an additional period for recovering deleted
+objects. A minimum retention policy and a lifecycle rule serve different
+purposes. Review the policies before applying an irreversible Bucket Lock.
+
+For the hourly bucket, use this lifecycle configuration:
+
+```json
+{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 7}}]}
+```
+
+Use the same configuration with `"age": 30` for the daily bucket. Leave the
+archive bucket without a Delete lifecycle rule. In the console, apply each
+rule from the corresponding bucket's **Lifecycle** tab.
+
+Grant the worker's ADC identity `storage.buckets.get`,
+`storage.objects.get`, and `storage.objects.create` on the dedicated backup
+buckets. A custom role with those permissions can be granted on each backup
+bucket. Use a separately authorized principal for restoring and managing
+retention. On a Compute Engine bench that shares one attached service account,
+the web and worker processes share its permissions unless configured with
+separate ADC identities. The archive copy requires object read on the daily
+bucket and object creation on the archive bucket. Lifecycle deletion is handled
+by Cloud Storage. Keep backup writers without object deletion permission.
+
+Install GnuPG and give workers access to a strong, single-line secret in a
+private file (mode `0600` or stricter). Preserve the secret separately from GCS
+and the bench. Keep old secrets available for earlier backups after rotation.
+The bundle is encrypted before upload, including site configuration. Plaintext
+staging uses a private temporary directory and can require several times the
+total attachment size in scratch space. Use an encrypted scratch filesystem
+with sufficient capacity and remove abandoned scratch directories after
+verifying their workers are stopped. The live source bucket should have Object
+Versioning enabled if attachments can change while the daily archive reads
+pinned generations. Apply a suitable lifecycle rule to **noncurrent** source
+generations only, with sufficient time for the daily job to finish. If a pinned
+generation disappears, the job fails without publishing an incomplete bundle.
+
+Apply the Frappe migration so the scheduler picks up the jobs and restart the
+site processes with the new configuration. Ensure the scheduler and long
+workers are running. Hourly dumps use UTC hour keys. The scheduler checks for a
+daily bundle at half past each hour, allowing another attempt after a failed
+run. Daily keys use the ERP system time zone. A full backup takes the
+site's exclusive writer lock while dumping the database and capturing cloud
+object generations. On a site with local attachments, the lock also covers
+creation of the attachment archives. Guarded requests can receive a retry
+response during this interval. This requires the same single-host and writer
+coordination as cutover. Leave room in the worker capacity for both jobs, and
+monitor object freshness as well as job errors.
+
+To run a smoke test on a staging site, use:
+
+```sh
+bench --site STAGING_SITE execute frappe.integrations.doctype.google_cloud_storage_settings.cloud_backup.backup_hourly
+bench --site STAGING_SITE execute frappe.integrations.doctype.google_cloud_storage_settings.cloud_backup.backup_daily
+```
+
+### Restore drill
+
+Download the chosen encrypted object with an authorized restore identity.
+Treat decrypted files as confidential. A daily or monthly object decrypts to
+a tar containing `database.sql.gz`, `site-config.json`, `public-files.tar`,
+and `private-files.tar`. An hourly object decrypts to `database.sql.gz` only.
+Use a distinct isolated site with compatible applications and no access to the
+production attachment bucket. Before restoring, preserve the target's own
+database credentials, disable its scheduler, and set the original site
+`encryption_key` in the target configuration through the usual secure
+configuration process. For a full restore:
+
+```sh
+umask 077
+mkdir -p ./restore-files
+gpg --batch --pinentry-mode loopback --passphrase-file /secure/backup-passphrase \
+  --output ./restore-files/site.tar --decrypt ./downloaded-backup.tar.gpg
+tar -xf ./restore-files/site.tar -C ./restore-files
+bench --site ISOLATED_RESTORE_SITE restore ./restore-files/database.sql.gz \
+  --with-public-files ./restore-files/public-files.tar \
+  --with-private-files ./restore-files/private-files.tar
+```
+
+Use an absolute restore path if invoking Bench from a different working
+directory. If the dump was captured after GCS activation, the database contains
+the source's enabled storage setting. **On the isolated restore site only**,
+reset that single setting to zero before serving the site, so Frappe reads the
+extracted local files. Keep the target's own bucket configuration and
+credentials. Verify representative document records and both file visibilities,
+including denial of anonymous access to private files, before relying on the
+backup. Generated previews registered separately from their source File may
+need to be regenerated after restore. For recovery to fresh GCS storage, first
+validate the local restore, then use the normal cutover procedure with a new empty prefix and bucket
+configuration. A restore from the hourly tier can recover database state
+independently, with the latest compatible attachment recovery point provided
+by the daily or archive tier.

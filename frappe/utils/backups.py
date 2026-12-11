@@ -186,6 +186,12 @@ class BackupGenerator:
 		Takes a new dump if existing file is old
 		and sends the link to the file as email
 		"""
+		if not ignore_files:
+			from frappe.integrations.doctype.google_cloud_storage_settings import storage
+
+			if storage.enabled():
+				frappe.throw(_("Run the configured GCS daily backup to include cloud attachments."))
+
 		# Check if file exists and is less than a day old
 		# If not Take Dump
 		if not force and not self.for_mariadb:
@@ -501,7 +507,7 @@ class BackupGenerator:
 		cmd.append(bin)
 		cmd.append(shlex.join(args))
 
-		command = " ".join(["set -o pipefail;", *cmd, "|", gzip_exc, ">>", self.backup_path_db])
+		command = " ".join(["set -o pipefail;", *cmd, "|", gzip_exc, ">>", shlex.quote(self.backup_path_db)])
 		if self.verbose:
 			print(command.replace(shlex.quote(self.password), "*" * 10) + "\n")
 

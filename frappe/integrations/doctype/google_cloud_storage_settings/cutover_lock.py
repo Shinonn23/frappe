@@ -110,6 +110,7 @@ def register_job(method_name):
 	"""Coordinate jobs except the jobs that acquire the exclusive lock themselves."""
 	module = "frappe.integrations.doctype.google_cloud_storage_settings.google_cloud_storage_settings."
 	if method_name not in {
-		module + "run_preflight", module + "run_reconcile", module + "run_cutover", module + "run_cleanup"
+		module + "run_preflight", module + "run_reconcile", module + "run_cutover", module + "run_cleanup",
+		"frappe.integrations.doctype.google_cloud_storage_settings.cloud_backup.backup_daily",
 	}:
 		register_writer(retry_if_busy=True)
