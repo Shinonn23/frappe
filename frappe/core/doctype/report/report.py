@@ -221,7 +221,7 @@ class Report(Document):
 		return res
 
 	def get_module_method(self, method):
-		if method not in ("execute", "execute_snapshot_report", "get_xlsx_styles"):
+		if method not in ("execute", "execute_snapshot_report", "get_xlsx_styles", "formatter"):
 			raise Exception("Unknown report method")
 
 		module = self.module or frappe.db.get_value("DocType", self.ref_doctype, "module")

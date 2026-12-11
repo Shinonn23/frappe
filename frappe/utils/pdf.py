@@ -129,6 +129,13 @@ def get_pdf(
 	return pdf
 
 
+def get_file_data_from_writer(writer):
+	"""Serialize a PDF assembled by applications that append documents."""
+	stream = io.BytesIO()
+	writer.write(stream)
+	return stream.getvalue()
+
+
 PDF_ENCRYPTION_ALGORITHM = "AES-256"
 
 
