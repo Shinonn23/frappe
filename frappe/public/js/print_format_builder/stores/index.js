@@ -5,7 +5,6 @@ import {
 	pluck,
 	serialize_layout,
 	typst_blockers_client,
-	legacy_blockers_client,
 } from "../utils";
 import { fields, layout_nodes } from "../layout";
 import { useConditions } from "../composables/useConditions";
@@ -158,7 +157,11 @@ export function getStore(print_format_name) {
 				: preview_doc.value?.letter_head
 				? Promise.resolve(preview_doc.value.letter_head)
 				: frappe.db
-						.get_value("Letter Head", { is_default: 1 }, "name")
+						.get_value(
+							"Letter Head",
+							{ is_default: 1, letter_head_for: "DocType" },
+							"name"
+						)
 						.then((r) => r?.message?.name || "");
 		return name_ready
 			.then((name) => {
@@ -184,7 +187,13 @@ export function getStore(print_format_name) {
 				print_format: print_format_name,
 			})
 			.then((r) => {
-				Object.assign(_print_format, r.message.values);
+				_print_format.classic_format_data = r.message.classic_format_data;
+				_print_format.print_format_builder = 0;
+				_print_format.print_format_builder_beta = 1;
+				_print_format.pdf_generator = "chrome";
+				if (_print_format.page_number === "Hide") {
+					_print_format.page_number = "Bottom Center";
+				}
 				if (r.message.dropped.length) {
 					frappe.msgprint({
 						title: __("Converted from the old Print Format Builder"),
@@ -382,17 +391,6 @@ export function getStore(print_format_name) {
 	const typst_blockers = computed(() =>
 		typst_blockers_client(print_format.value, layout.value, letterhead.value)
 	);
-	const legacy_blockers = computed(() =>
-		legacy_blockers_client(print_format.value, layout.value, letterhead.value)
-	);
-	watch(legacy_blockers, (blockers, prev) => {
-		if ((blockers || []).join() === (prev || []).join()) return;
-		if (!blockers.length || print_format.value?.pdf_generator !== "WeasyPrint") return;
-		frappe.show_alert({
-			message: __("WeasyPrint cannot render: {0}", [blockers.join(", ")]),
-			indicator: "orange",
-		});
-	});
 	const has_typst_block = computed(() => {
 		for (const node of layout_nodes(layout.value)) {
 			if (node.fieldtype === "Typst") return true;
@@ -439,7 +437,6 @@ export function getStore(print_format_name) {
 		meta,
 		layout,
 		typst_blockers,
-		legacy_blockers,
 		has_typst_block,
 		dirty,
 		needs_setup,

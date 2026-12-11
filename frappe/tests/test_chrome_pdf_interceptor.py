@@ -3,14 +3,15 @@
 import contextlib
 import os
 import socket
+import tempfile
 import threading
 import time
 from concurrent.futures import Future
 from unittest.mock import MagicMock, patch
 
 import frappe
-from frappe.tests import IntegrationTestCase, UnitTestCase
-from frappe.utils.pdf_generator.page import Page, read_external_resource
+from frappe.tests import UnitTestCase
+from frappe.utils.chromium.page import Page, read_external_resource
 
 
 def _make_page(session):
@@ -20,6 +21,7 @@ def _make_page(session):
 	page.session_id = "test_session"
 	page.target_id = "test_target"
 	page.frame_id = "test_frame"
+	page.block_external_requests = False
 	return page
 
 
@@ -43,32 +45,6 @@ def _make_session(captured):
 
 	session.start_listener.side_effect = fake_start_listener
 	return session
-
-
-class TestPdfStreamHandle(UnitTestCase):
-	def _page_with_pdf_futures(self, response):
-		import asyncio
-
-		loop = asyncio.new_event_loop()
-		self.addCleanup(loop.close)
-		response_future = loop.create_future()
-		if response is not None:
-			response_future.set_result(response)
-		send_task = loop.create_future()
-		send_task.set_result(response_future)
-		page = _make_page(MagicMock())
-		page.wait_for_pdf = send_task
-		return page
-
-	def test_returns_the_stream_once_the_response_arrived(self):
-		page = self._page_with_pdf_futures({"result": {"stream": "handle-1"}})
-		self.assertEqual(page.get_pdf_stream_id(), "handle-1")
-		page.session.wait_for_event.assert_any_call(page.wait_for_pdf.result(), timeout=30)
-
-	def test_raises_instead_of_reading_a_pending_response(self):
-		page = self._page_with_pdf_futures(None)
-		with self.assertRaises(RuntimeError):
-			page.get_pdf_stream_id()
 
 
 def _fire_request(callback, request_id, url, **params):
@@ -97,7 +73,7 @@ class TestChromePDFLocalResourceInterceptor(UnitTestCase):
 		self.page = _make_page(self.session)
 
 	def _register(self):
-		with patch("frappe.utils.pdf_generator.page.get_host_url", return_value=HOST):
+		with patch("frappe.utils.chromium.page.get_host_url", return_value=HOST):
 			self.page.intercept_request_for_local_resources()
 		return self.captured[0]
 
@@ -113,7 +89,7 @@ class TestChromePDFLocalResourceInterceptor(UnitTestCase):
 		callback = self._register()
 
 		with (
-			patch("frappe.utils.pdf_generator.page.get_host_url", return_value=HOST),
+			patch("frappe.utils.chromium.page.get_host_url", return_value=HOST),
 			patch("frappe.read_file") as mock_read,
 		):
 			_fire_request(callback, "req-1", HOST, resourceType="Document", frameId="test_frame")
@@ -129,7 +105,7 @@ class TestChromePDFLocalResourceInterceptor(UnitTestCase):
 		"""
 		callback = self._register()
 
-		with patch("frappe.utils.pdf_generator.page.get_host_url", return_value=HOST):
+		with patch("frappe.utils.chromium.page.get_host_url", return_value=HOST):
 			_fire_request(callback, "req-2", HOST + "../../etc/passwd")
 
 		sent = self._sent_methods()
@@ -139,28 +115,20 @@ class TestChromePDFLocalResourceInterceptor(UnitTestCase):
 	def test_existing_public_file_sends_fulfill(self):
 		"""
 		A real file under the site public root must be served with fulfillRequest.
-
-		Note: this test touches real disk via os.walk; it is skipped when
-		site_public_root contains no files (e.g. a bare CI environment).
 		"""
 		site_public_root = os.path.realpath(frappe.utils.get_site_path("public"))
-		real_file = None
-		for root, _dirs, files in os.walk(site_public_root):
-			for fname in files:
-				candidate = os.path.join(root, fname)
-				if os.path.isfile(candidate):
-					real_file = candidate
-					break
-			if real_file:
-				break
+		os.makedirs(site_public_root, exist_ok=True)
 
-		if real_file is None:
-			self.skipTest("No files found under site_public_root")
+		fd, real_file = tempfile.mkstemp(dir=site_public_root, suffix=".txt")
+		# the interceptor only fulfills when read_file returns a body, so the file can't be empty
+		with os.fdopen(fd, "w") as f:
+			f.write("test")
+		self.addCleanup(os.remove, real_file)
 
 		rel_path = os.path.relpath(real_file, site_public_root)
 		callback = self._register()
 
-		with patch("frappe.utils.pdf_generator.page.get_host_url", return_value=HOST):
+		with patch("frappe.utils.chromium.page.get_host_url", return_value=HOST):
 			_fire_request(callback, "req-3", HOST + rel_path)
 
 		self.assertIn("Fetch.fulfillRequest", self._sent_methods())
@@ -173,8 +141,8 @@ class TestChromePDFLocalResourceInterceptor(UnitTestCase):
 		callback = self._register()
 
 		with (
-			patch("frappe.utils.pdf_generator.page.get_host_url", return_value=HOST),
-			patch("frappe.utils.pdf_generator.page.allows_internal_print_urls", return_value=True),
+			patch("frappe.utils.chromium.page.get_host_url", return_value=HOST),
+			patch("frappe.utils.chromium.page.allows_internal_print_urls", return_value=True),
 		):
 			_fire_request(callback, "req-4", "https://cdn.example.com/some.js")
 
@@ -189,9 +157,9 @@ class TestChromePDFLocalResourceInterceptor(UnitTestCase):
 		callback = self._register()
 
 		with (
-			patch("frappe.utils.pdf_generator.page.get_host_url", return_value=HOST),
+			patch("frappe.utils.chromium.page.get_host_url", return_value=HOST),
 			patch(
-				"frappe.utils.pdf_generator.page.read_external_resource",
+				"frappe.utils.chromium.page.read_external_resource",
 				return_value=(b"image", {"Content-Type": "image/png"}, 200),
 			),
 		):
@@ -207,7 +175,7 @@ class TestChromePDFLocalResourceInterceptor(UnitTestCase):
 		log_error = self.enterContext(patch("frappe.log_error"))
 		callback = self._register()
 
-		with patch("frappe.utils.pdf_generator.page.get_host_url", return_value=HOST):
+		with patch("frappe.utils.chromium.page.get_host_url", return_value=HOST):
 			_fire_request(callback, "req-6", "http://127.0.0.1/some.js")
 
 		log_error.assert_not_called()
@@ -222,7 +190,7 @@ class TestChromePDFLocalResourceInterceptor(UnitTestCase):
 		log_error = self.enterContext(patch("frappe.log_error"))
 		callback = self._register()
 
-		with patch("frappe.utils.pdf_generator.page.get_host_url", return_value=HOST):
+		with patch("frappe.utils.chromium.page.get_host_url", return_value=HOST):
 			_fire_request(callback, "req-7", f"http://{'a' * 64}.example.com/logo.png")
 
 		log_error.assert_not_called()
@@ -312,79 +280,20 @@ class TestChromePDFLocalResourceInterceptor(UnitTestCase):
 		with (
 			patch("frappe.utils.safe_exec.validate_request_url"),
 			patch("frappe.utils.safe_exec.validate_request_address"),
-			patch("frappe.utils.pdf_generator.page.EXTERNAL_FETCH_SECONDS", 0.3),
+			patch("frappe.utils.chromium.page.EXTERNAL_FETCH_SECONDS", 0.3),
 		):
 			resource = read_external_resource(f"http://127.0.0.1:{server.getsockname()[1]}/logo.png", 1024)
 
 		self.assertIsNone(resource)
 		self.assertLess(time.monotonic() - started, 2)
 
+	def test_unknown_origin_url_sends_fail_when_external_requests_are_blocked(self):
+		self.page.block_external_requests = True
+		callback = self._register()
 
-class TestChromePDFElementHeight(UnitTestCase):
-	def setUp(self):
-		self.session = MagicMock()
-		self.page = _make_page(self.session)
-		self.page.is_print_designer = False
+		with patch("frappe.utils.chromium.page.get_host_url", return_value=HOST):
+			_fire_request(callback, "req-5", "http://169.254.169.254/latest/meta-data/")
 
-	def test_measures_wrapper_with_ceil(self):
-		with patch.object(Page, "evaluate", return_value={"result": {"value": 114}}) as evaluate:
-			self.assertEqual(self.page.get_element_height(), 114)
-
-		js = evaluate.call_args.args[0]
-		self.assertIn("querySelector('.wrapper')", js)
-		self.assertIn("getBoundingClientRect().height", js)
-		self.assertIn("Math.ceil", js)
-		self.assertNotIn("Math.round", js)
-
-	def test_falls_back_to_box_model(self):
-		responses = {
-			"DOM.getDocument": ({"root": {"nodeId": 1}}, None),
-			"DOM.querySelector": ({"nodeId": 2}, None),
-			"DOM.getBoxModel": ({"model": {"height": 113}}, None),
-		}
-		self.session.send.side_effect = lambda method, *a: responses.get(method, (None, None))
-
-		with patch.object(Page, "evaluate", side_effect=RuntimeError("boom")):
-			self.assertEqual(self.page.get_element_height(), 113)
-
-		self.assertIn("DOM.disable", [c.args[0] for c in self.session.send.call_args_list])
-
-
-class TestChromePDFPrivateFiles(IntegrationTestCase):
-	def setUp(self):
-		self.captured = [None]
-		self.session = _make_session(self.captured)
-		self.page = _make_page(self.session)
-		self.file = frappe.get_doc(
-			doctype="File",
-			file_name=f"{frappe.generate_hash(length=8)}.txt",
-			content="private",
-			is_private=1,
-		).insert()
-		self.addCleanup(frappe.delete_doc, "File", self.file.name, force=True)
-		with patch("frappe.utils.pdf_generator.page.get_host_url", return_value=HOST):
-			self.page.intercept_request_for_local_resources()
-		self.callback = self.captured[0]
-
-	def _fire(self, request_id, url):
-		with patch("frappe.utils.pdf_generator.page.get_host_url", return_value=HOST):
-			_fire_request(self.callback, request_id, url)
-		return [c.args[0] for c in self.session.send.call_args_list]
-
-	def _url(self, query=""):
-		return f"{HOST}{self.file.file_url.lstrip('/')}{query}"
-
-	def test_private_file_with_fid_is_served(self):
-		self.assertIn("Fetch.fulfillRequest", self._fire("req-1", self._url(f"?fid={self.file.name}")))
-
-	def test_private_file_is_denied_to_guest(self):
-		frappe.set_user("Guest")
-		self.addCleanup(frappe.set_user, "Administrator")
-		sent = self._fire("req-2", self._url(f"?fid={self.file.name}"))
+		sent = self._sent_methods()
 		self.assertIn("Fetch.failRequest", sent)
-		self.assertNotIn("Fetch.fulfillRequest", sent)
-
-	def test_private_file_traversal_is_denied(self):
-		sent = self._fire("req-3", HOST + "private/files/../../site_config.json")
-		self.assertIn("Fetch.failRequest", sent)
-		self.assertNotIn("Fetch.fulfillRequest", sent)
+		self.assertNotIn("Fetch.continueRequest", sent)

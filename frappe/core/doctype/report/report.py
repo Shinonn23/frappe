@@ -470,6 +470,16 @@ class Report(Document):
 
 		self.db_set("disabled", cint(disable))
 
+	def get_formatter_from_module(self):
+		"""Return the module's `formatter(value, column, data, default_formatter)`, used by PDFs built on the server."""
+		if self.is_standard != "Yes" or self.report_type != "Script Report":
+			return
+
+		try:
+			return self.get_module_method("formatter")
+		except AttributeError:
+			return
+
 	def get_xlsx_styles_from_module(self, metadata: XLSXMetadata) -> dict:
 		if self.is_standard != "Yes" or self.report_type not in ("Query Report", "Script Report"):
 			return

@@ -6,6 +6,7 @@ import json
 import frappe
 from frappe.model import no_value_fields
 from frappe.utils import cint, flt
+from frappe.utils.print_format_generator import layout_page_settings
 
 ASSUMED_BODY_WIDTH_PX = 750
 DEFAULT_COLUMN_WIDTH_PCT = 10
@@ -15,13 +16,6 @@ MAX_DEFAULT_TABLE_COLUMNS = 8
 CONVERTED_SECTION_GAP_PX = 10
 MARGIN_FIELDS = ("margin_top", "margin_bottom", "margin_left", "margin_right")
 NUMERIC_DEFAULT_FIELDS = ("font_size", *MARGIN_FIELDS)
-CONVERTED_FIELDS = ("pdf_generator", "page_number", *NUMERIC_DEFAULT_FIELDS)
-CONVERSION_VALUE_FIELDS = (
-	"classic_format_data",
-	"print_format_builder",
-	"print_format_builder_beta",
-	*CONVERTED_FIELDS,
-)
 
 DEFAULT_PRINT_HEADING = (
 	'{%- set heading = doc.get("select_print_heading") or doc.get("print_heading") or doc.doctype -%}'
@@ -29,27 +23,6 @@ DEFAULT_PRINT_HEADING = (
 	'<div class="print-heading"><h2><div>{{ _(heading) }}</div>'
 	'<small class="sub-heading">{{ _(sub_heading|string) }}</small></h2></div>'
 )
-
-
-def renders_from_file(doc) -> bool:
-	"""Whether the format prints from an HTML file shipped in its module.
-
-	`printview.get_print_format` reads that file and ignores the row's own
-	`html`, so the builder has nothing to edit and must not offer to."""
-	import os
-
-	from frappe.modules import get_module_path, scrub
-
-	if doc.get("standard") != "Yes" or doc.get("custom_format") or doc.get("raw_printing"):
-		return False
-	module = doc.get("module") or frappe.db.get_value("DocType", doc.get("doc_type"), "module")
-	if not module or frappe.get_cached_value("Module Def", module, "custom"):
-		return False
-	try:
-		path = os.path.join(get_module_path(module, "Print Format", doc.name), scrub(doc.name) + ".html")
-	except (frappe.DoesNotExistError, ImportError):
-		return False
-	return os.path.exists(path)
 
 
 def is_classic_layout(format_data) -> bool:
@@ -64,23 +37,19 @@ def is_classic_layout(format_data) -> bool:
 
 
 def uses_beta_renderer(print_format) -> bool:
-	"""Whether a format renders through the builder renderer: only formats flagged
-	`print_format_builder_beta`; classic layouts keep the standard template."""
 	if not print_format:
 		return False
 	if print_format.get("custom_format") or print_format.get("raw_printing"):
 		return False
+	# Print Designer formats carry their own format_data schema and renderer;
+	# also covers rows whose beta flag was flipped wrongly on insert
 	if print_format.get("print_designer"):
 		return False
-	if not print_format.get("print_format_builder_beta"):
-		return False
-	return print_format.get("standard") != "Yes" or bool(print_format.get("format_data"))
-
-
-def uses_legacy_weasyprint(print_format) -> bool:
-	"""A builder format still stored on WeasyPrint renders through the frozen v16
-	generator and templates until it is switched to Chrome or Typst."""
-	return uses_beta_renderer(print_format) and print_format.get("pdf_generator") == "WeasyPrint"
+	if print_format.get("print_format_builder_beta"):
+		# a standard format with no layout is a file-based Jinja format whose
+		# flag was set wrongly on insert — the beta renderer has nothing to draw
+		return print_format.get("standard") != "Yes" or bool(print_format.get("format_data"))
+	return is_classic_layout(print_format.get("format_data"))
 
 
 def convert_classic_to_beta(format_data, meta, print_format=None) -> tuple[dict, list]:
@@ -89,8 +58,6 @@ def convert_classic_to_beta(format_data, meta, print_format=None) -> tuple[dict,
 
 	Returns (layout, dropped) where dropped lists fieldnames that no longer
 	exist in the doctype and were left out of the converted layout."""
-	from frappe.utils.print_format_generator import layout_page_settings
-
 	dropped = []
 	show_section_headings = cint(print_format.get("show_section_headings")) if print_format else 0
 	line_breaks = cint(print_format.get("line_breaks")) if print_format else 0
@@ -101,8 +68,11 @@ def convert_classic_to_beta(format_data, meta, print_format=None) -> tuple[dict,
 		"header": {"columns": [{"label": "", "fields": []}]},
 		"footer": {"columns": [{"label": "", "fields": []}]},
 	}
-	if layout_page_settings({"page": {"size": paper_size}}):
-		layout["page"] = {"size": paper_size}
+	page = {"size": paper_size}
+	if paper_size == "Custom":
+		page.update(width=print_format.get("paper_width"), height=print_format.get("paper_height"))
+	if layout_page_settings({"page": page}):
+		layout["page"] = page
 
 	data = [frappe._dict(df) for df in (format_data or []) if isinstance(df, dict)]
 
@@ -305,28 +275,20 @@ def convert_print_format(doc):
 
 	Keeps the original classic array in `classic_format_data` so the conversion
 	is reversible and re-runnable."""
-	if doc.custom_format or doc.raw_printing or renders_from_file(doc):
+	if doc.custom_format or doc.raw_printing:
 		return
-	backup = parse_classic_backup(doc.classic_format_data)
-	if backup:
-		format_data = backup["format_data"]
-		fields = backup["fields"]
-	else:
-		try:
-			format_data = json.loads(doc.format_data) if doc.format_data else []
-		except ValueError:
-			return
-		fields = {f: doc.get(f) for f in CONVERTED_FIELDS}
+	source = doc.classic_format_data or doc.format_data
+	if not source:
+		return
+	try:
+		format_data = json.loads(source)
+	except ValueError:
+		return
 	if not isinstance(format_data, list):
 		return
 
-	meta = frappe.get_meta(doc.doc_type)
-	if format_data:
-		layout, dropped = convert_classic_to_beta(format_data, meta, doc)
-		repair_layout(layout)
-	else:
-		layout, dropped = create_default_layout(meta), []
-	doc.classic_format_data = json.dumps({"format_data": format_data, "fields": fields}, indent=1)
+	layout, dropped = convert_classic_to_beta(format_data, frappe.get_meta(doc.doc_type), doc)
+	doc.classic_format_data = json.dumps(format_data, indent=1)
 	doc.format_data = json.dumps(layout, indent=1)
 	doc.print_format_builder = 0
 	doc.print_format_builder_beta = 1
@@ -338,82 +300,26 @@ def convert_print_format(doc):
 	return dropped
 
 
-def conversion_values(doc) -> dict:
-	return {f: doc.get(f) for f in CONVERSION_VALUE_FIELDS}
+def renders_from_file(doc) -> bool:
+	"""Whether the format prints from an HTML file shipped in its module.
 
+	`printview.get_print_format` reads that file and ignores the row's own
+	`html`, so the builder has nothing to edit and must not offer to."""
+	import os
 
-def parse_classic_backup(classic_format_data) -> dict | None:
-	"""The `{"format_data": [...], "fields": {...}}` backup `convert_print_format` writes."""
-	if not classic_format_data:
-		return None
+	from frappe.modules import get_module_path, scrub
+
+	if doc.get("standard") != "Yes" or doc.get("custom_format") or doc.get("raw_printing"):
+		return False
+	module = doc.get("module") or frappe.db.get_value("DocType", doc.get("doc_type"), "module")
+	if not module or frappe.get_cached_value("Module Def", module, "custom"):
+		return False
 	try:
-		backup = json.loads(classic_format_data)
-	except ValueError:
-		return None
-	if isinstance(backup, list):
-		return {"format_data": backup, "fields": {}}
-	if not isinstance(backup, dict) or not isinstance(backup.get("format_data"), list):
-		return None
-	return {"format_data": backup["format_data"], "fields": backup.get("fields") or {}}
-
-
-def restore_classic_format(doc) -> bool:
-	"""Reverse `convert_print_format` in place from the `classic_format_data` backup."""
-	backup = parse_classic_backup(doc.classic_format_data)
-	if not backup:
+		path = os.path.join(get_module_path(module, "Print Format", doc.name), scrub(doc.name) + ".html")
+	except (frappe.DoesNotExistError, ImportError):
+		# the module is not on disk, so printing cannot read a file either
 		return False
-	doc.format_data = json.dumps(backup["format_data"], indent=1)
-	for fieldname in CONVERTED_FIELDS:
-		if fieldname in backup["fields"]:
-			doc.set(fieldname, backup["fields"][fieldname])
-	doc.classic_format_data = None
-	doc.print_format_builder = 1
-	doc.print_format_builder_beta = 0
-	return True
-
-
-def repair_layout(layout) -> bool:
-	"""Give a converted layout the defaults the builder expects: a full-width serial
-	column and spacing between sections."""
-	if not isinstance(layout, dict):
-		return False
-	changed = False
-	zones = [layout.get("header"), layout.get("footer"), *(layout.get("sections") or [])]
-	for zone in zones:
-		for column in (zone or {}).get("columns", []):
-			for field in column.get("fields", []):
-				if widen_serial_column(field.get("table_columns")):
-					changed = True
-	if add_section_spacing(layout):
-		changed = True
-	return changed
-
-
-def add_section_spacing(layout) -> bool:
-	"""Skipped once any section carries spacing: someone has been in the builder since."""
-	sections = [s for s in (layout.get("sections") or [])[1:] if isinstance(s, dict)]
-	if any(s.get("margin") or s.get("padding") for s in sections):
-		return False
-	for section in sections:
-		section["margin"] = {"top": CONVERTED_SECTION_GAP_PX, "right": 0, "bottom": 0, "left": 0}
-	return bool(sections)
-
-
-def widen_serial_column(table_columns) -> bool:
-	if not table_columns:
-		return False
-	sr = table_columns[0]
-	width = sr.get("width")
-	if sr.get("fieldname") != "idx" or not width or width >= DEFAULT_COLUMN_WIDTH_PCT:
-		return False
-	others = sum(col.get("width") or 0 for col in table_columns[1:])
-	if others:
-		factor = (others - (DEFAULT_COLUMN_WIDTH_PCT - width)) / others
-		for col in table_columns[1:]:
-			if col.get("width"):
-				col["width"] = round(col["width"] * factor, 2)
-	sr["width"] = DEFAULT_COLUMN_WIDTH_PCT
-	return True
+	return os.path.exists(path)
 
 
 def is_printable_docfield(df) -> bool:
@@ -461,12 +367,12 @@ def create_default_layout(meta) -> dict:
 	for df in meta.fields:
 		if not df.fieldname:
 			continue
-		if df.fieldtype == "Section Break":
+		if df.fieldtype in ("Section Break", "Tab Break"):
 			state.skip = bool(cint(df.print_hide))
 			if state.skip:
 				state.section = state.column = None
 			else:
-				new_section(df)
+				new_section(df if df.fieldtype == "Section Break" else None)
 		elif state.skip:
 			continue
 		elif df.fieldtype == "Column Break":
@@ -494,18 +400,77 @@ def create_default_layout(meta) -> dict:
 	return layout
 
 
-@frappe.whitelist()
+def get_default_print_format(doctype: str):
+	"""Return an unsaved "Standard" beta Print Format for a doctype so the default
+	(no custom format) print renders through the new renderer."""
+	pf = frappe.new_doc("Print Format")
+	pf.name = "Standard"
+	pf.doc_type = doctype
+	pf.standard = "Yes"
+	pf.print_format_builder_beta = 1
+	pf.pdf_generator = ""
+	pf.format_data = json.dumps(create_default_layout(frappe.get_meta(doctype)))
+	pf.flags.is_default_layout = True
+	return pf
+
+
+@frappe.whitelist(methods=["GET", "POST"])
 def get_beta_layout(print_format: str) -> dict:
 	"""Convert a classic format's layout for the print format builder (read-only,
 	the conversion is persisted only when the user saves)."""
 	doc = frappe.get_doc("Print Format", print_format)
 	doc.check_permission("write")
 
-	dropped = convert_print_format(doc)
-	if dropped is None:
-		frappe.throw(frappe._("{0} is not a classic print format").format(print_format))
-	return {
-		"layout": json.loads(doc.format_data),
-		"dropped": dropped,
-		"values": conversion_values(doc),
-	}
+	not_classic = frappe._("{0} is not a classic print format").format(print_format)
+	if doc.custom_format or doc.raw_printing or not doc.format_data:
+		frappe.throw(not_classic)
+	try:
+		format_data = json.loads(doc.format_data)
+	except ValueError:
+		frappe.throw(not_classic)
+	if not isinstance(format_data, list):
+		frappe.throw(not_classic)
+
+	layout, dropped = convert_classic_to_beta(format_data, frappe.get_meta(doc.doc_type), doc)
+	return {"layout": layout, "dropped": dropped, "classic_format_data": doc.format_data}
+
+
+def migrate_all_classic_formats():
+	"""Convert every classic builder format on the site — standard (app-shipped) and
+	custom alike. Non-classic formats are skipped by convert_print_format. Standard
+	formats are written straight to the db so the conversion is not exported back to
+	the app's source files; the render-time shim re-converts any that a later app
+	sync reverts to classic. Idempotent: re-converts from `classic_format_data`."""
+	names = frappe.get_all(
+		"Print Format",
+		filters={"custom_format": 0, "raw_printing": 0, "print_format_builder_beta": 0},
+		pluck="name",
+	)
+	report = {}
+	for name in names:
+		try:
+			doc = frappe.get_doc("Print Format", name)
+			dropped = convert_print_format(doc)
+			if dropped is None:
+				continue
+			if doc.standard == "Yes":
+				frappe.db.set_value(
+					"Print Format",
+					name,
+					{
+						"format_data": doc.format_data,
+						"classic_format_data": doc.classic_format_data,
+						"print_format_builder": 0,
+						"print_format_builder_beta": 1,
+						"pdf_generator": doc.pdf_generator,
+						"page_number": doc.page_number,
+						**{f: doc.get(f) for f in NUMERIC_DEFAULT_FIELDS},
+					},
+					update_modified=False,
+				)
+			else:
+				doc.save(ignore_permissions=True)
+			report[name] = dropped
+		except Exception:
+			frappe.log_error(title=f"Print Format conversion failed: {name}")
+	return report

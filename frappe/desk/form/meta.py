@@ -207,6 +207,8 @@ class FormMeta(Meta):
 			as_dict=1,
 			update={"doctype": ":Print Format"},
 		)
+		if modules := frappe.get_hooks("document_print_format_modules"):
+			print_formats = [pf for pf in print_formats if pf.module in modules]
 		roles = frappe.get_all(
 			"Has Role",
 			filters={"parenttype": "Print Format", "parent": ("in", [pf.name for pf in print_formats])},

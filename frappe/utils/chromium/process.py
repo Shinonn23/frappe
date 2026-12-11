@@ -2,7 +2,7 @@ import os
 import platform
 import signal
 import subprocess
-import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -11,14 +11,34 @@ import requests
 
 import frappe
 from frappe import _
+from frappe.utils.chromium.download import find_or_download_chromium_executable
 from frappe.utils.data import cint
-from frappe.utils.print_utils import find_or_download_chromium_executable
-
-# TODO: close browser when worker is killed.
 
 
-class ChromePDFGenerator:
+class ChromiumManager:
 	_instance = None
+	# Serializes obtain/register/teardown under threaded serving: without it,
+	# one request's per-request teardown can terminate the chromium another
+	# request obtained but hasn't registered a browser on yet.
+	_lock = threading.RLock()
+
+	@classmethod
+	def acquire(cls):
+		"""Return (manager, token) with the token already registered, atomically.
+
+		Holding a registered token keeps _close_browser from tearing chromium
+		down while this request is using it."""
+		with cls._lock:
+			manager = cls()
+			token = frappe.utils.random_string(10)
+			manager.add_browser(token)
+			return manager, token
+
+	def release(self, token):
+		"""Deregister the token and tear chromium down if nobody else holds one."""
+		with ChromiumManager._lock:
+			self.remove_browser(token)
+			self._close_browser()
 
 	def add_browser(self, browser):
 		self._browsers.append(browser)
@@ -62,11 +82,7 @@ class ChromePDFGenerator:
 		# only when we want to chromium on separate docker / server ( not implemented/tested yet )
 		self.CHROMIUM_WEBSOCKET_URL = site_config.get("chromium_websocket_url", "")
 		if self.CHROMIUM_WEBSOCKET_URL:
-			from frappe.integrations.doctype.google_cloud_storage_settings import storage as gcs_storage
-
-			if gcs_storage.enabled():
-				frappe.throw(_("External Chromium cannot be verified to use memory-only storage."))
-			frappe.warn("Using external chromium websocket url. Make sure it is accessible.")
+			frappe.logger("pdf").warning("Using external chromium websocket url. Make sure it is accessible.")
 			self._devtools_url = self.CHROMIUM_WEBSOCKET_URL
 			return
 
@@ -110,13 +126,7 @@ class ChromePDFGenerator:
 		  https://source.chromium.org/chromium/chromium/src/+/main:content/app/content_main.cc;l=229-241?q=DBUS_SESSION_BUS_ADDRESS&ss=chromium
 		"""
 		self._reap_orphaned_chromium()
-		self._chromium_env = None
 		try:
-			from frappe.integrations.doctype.google_cloud_storage_settings import storage as gcs_storage
-
-			memory_only = gcs_storage.enabled()
-			if memory_only and debug:
-				frappe.throw(_("Interactive Chromium debugging is unavailable with Google Cloud Storage."))
 			if debug:
 				command_args = [
 					"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",  # path to locally installed chrome browser for debugging.
@@ -139,6 +149,7 @@ class ChromePDFGenerator:
 					"--enable-features=NetworkServiceInProcess2",
 					"--disable-field-trial-config",
 					"--disable-background-networking",
+					"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 					"--disable-background-timer-throttling",
 					"--disable-backgrounding-occluded-windows",
 					"--disable-back-forward-cache",
@@ -150,7 +161,7 @@ class ChromePDFGenerator:
 					"--disable-default-apps",
 					"--disable-dev-shm-usage",
 					"--disable-extensions",
-					"--disable-features=ImprovedCookieControls,LazyFrameLoading,GlobalMediaControls,DestroyProfileOnBrowserClose,MediaRouter,DialMediaRouteProvider,AcceptCHFrame,AutoExpandDetailsElement,CertificateTransparencyComponentUpdater,AvoidUnnecessaryBeforeUnloadCheckSync,Translate,HttpsUpgrades,PaintHolding,ThirdPartyStoragePartitioning,LensOverlay,PlzDedicatedWorker",
+					"--disable-features=ImprovedCookieControls,LazyFrameLoading,GlobalMediaControls,DestroyProfileOnBrowserClose,MediaRouter,DialMediaRouteProvider,AcceptCHFrame,AutoExpandDetailsElement,CertificateTransparencyComponentUpdater,AvoidUnnecessaryBeforeUnloadCheckSync,Translate,HttpsUpgrades,PaintHolding,ThirdPartyStoragePartitioning,LensOverlay,PlzDedicatedWorker,LocalNetworkAccessChecks",
 					"--allow-pre-commit-input",
 					"--disable-hang-monitor",
 					"--disable-ipc-flooding-protection",
@@ -182,19 +193,9 @@ class ChromePDFGenerator:
 					# "--disable-checker-imaging",
 				]
 
-			if memory_only:
-				self._memory_workspace = tempfile.TemporaryDirectory(prefix="frappe-chromium-", dir=gcs_storage.memory_directory())
-				root = self._memory_workspace.name
-				command_args = [arg for arg in command_args if not arg.startswith("--user-data-dir=") and arg != "--disable-dev-shm-usage"]
-				command_args.extend([f"--user-data-dir={root}/profile", f"--disk-cache-dir={root}/cache"])
-				self._chromium_env = os.environ.copy()
-				self._chromium_env.update({"TMPDIR": root, "XDG_CACHE_HOME": root, "XDG_CONFIG_HOME": root, "XDG_RUNTIME_DIR": root})
 			self._start_chromium_process(command_args)
 
 		except Exception as e:
-			if workspace := getattr(self, "_memory_workspace", None):
-				workspace.cleanup()
-				self._memory_workspace = None
 			frappe.log_error(f"Error starting Chromium: {e}")
 			frappe.throw(_("Could not start Chromium. Check logs for details."))
 
@@ -203,6 +204,8 @@ class ChromePDFGenerator:
 	# from print_designer.pdf_generator.monitor_subprocess import monitor_subprocess_usage
 	# @monitor_subprocess_usage(interval=0.1)
 	def _start_chromium_process(self, command_args):
+		# stdout is never read, and an unread PIPE fills the OS buffer and blocks
+		# chromium on write; stderr is drained after the DevTools URL is captured.
 		if platform.system().lower() == "windows":
 			# hide cmd window
 			startupinfo = subprocess.STARTUPINFO()
@@ -210,20 +213,20 @@ class ChromePDFGenerator:
 			startupinfo.wShowWindow = subprocess.SW_HIDE
 			self._chromium_process = subprocess.Popen(
 				command_args,
-				stdout=subprocess.PIPE,
+				stdout=subprocess.DEVNULL,
 				stderr=subprocess.PIPE,
+				errors="replace",
 				startupinfo=startupinfo,
 				text=True,
-				env=getattr(self, "_chromium_env", None),
 			)
 		else:
 			self._chromium_process = subprocess.Popen(
 				command_args,
-				stdout=subprocess.PIPE,
+				stdout=subprocess.DEVNULL,
 				stderr=subprocess.PIPE,
 				text=True,
+				errors="replace",
 				start_new_session=True,
-				env=getattr(self, "_chromium_env", None),
 			)
 		return self._chromium_process
 
@@ -253,17 +256,28 @@ class ChromePDFGenerator:
 
 		Cleanup normally happens in the caller's `finally`, but a worker killed
 		mid-render (dev auto-reload, SIGKILL, crash) never runs it and its
-		chromium survives forever. Such processes are reparented to init/launchd
-		(ppid 1), so kill anything running this bench's chromium binary whose
-		parent is gone before starting a new one.
+		chromium survives forever. Such processes are reparented to init, launchd
+		or a subreaper like `systemd --user`, so before starting a new one kill
+		every headless process of this bench's chromium binary whose parent is
+		pid 1. For the binary downloaded into the bench, which nothing else runs,
+		a parent that is neither a Python worker nor chromium itself counts too.
 		"""
 		chromium_path = os.path.realpath(self._chromium_path)
+		owners = {psutil.Process().exe(), chromium_path}
+		bench_chromium_dir = os.path.join(os.path.realpath(frappe.utils.get_bench_path()), "chromium", "")
+		is_bench_chromium = chromium_path.startswith(bench_chromium_dir)
 		for proc in psutil.process_iter(["exe", "ppid", "cmdline"]):
 			try:
 				if (
-					proc.info["ppid"] == 1
-					and proc.info["exe"] == chromium_path
+					proc.info["exe"] == chromium_path
 					and "--headless" in (proc.info["cmdline"] or [])
+					and (
+						proc.info["ppid"] == 1
+						or (
+							is_bench_chromium
+							and os.path.realpath(psutil.Process(proc.info["ppid"]).exe()) not in owners
+						)
+					)
 				):
 					for child in proc.children(recursive=True):
 						child.kill()
@@ -272,6 +286,11 @@ class ChromePDFGenerator:
 				continue
 
 	def _set_devtools_url(self, retry=True):
+		with ChromiumManager._lock:
+			if not self._devtools_url:
+				self._set_devtools_url_locked(retry)
+
+	def _set_devtools_url_locked(self, retry):
 		"""
 		Monitor Chromium's stderr for the DevTools WebSocket URL
 		----------------
@@ -285,15 +304,15 @@ class ChromePDFGenerator:
 		"""
 		stderr = self._chromium_process.stderr
 		start_time = time.time()
-		exited = False
+		output = []
 
 		while time.time() - start_time < self.START_TIMEOUT:
 			# Read a single line from stderr and check if it contains the DevTools URL.
 			# Not using select() because it is not supported on Windows for non-socket file descriptors.
 			line = stderr.readline()
 			if not line:
-				exited = True
 				break
+			output.append(line)
 			# not sure if "DevTools listening on" is consistent in all chromium versions.
 			if "DevTools listening on" in line:
 				url_start = line.find("ws://")
@@ -301,36 +320,71 @@ class ChromePDFGenerator:
 					self._devtools_url = line[url_start:].strip()
 					break
 
-		if not self._devtools_url:
-			alive = not exited and self._chromium_process.poll() is None
-			if not (retry and alive):
-				self._signal_chromium()
-				if self._chromium_process.poll() is not None:
-					raise RuntimeError("Chromium exited before DevTools became available.")
-				raise TimeoutError("Chromium took too long to start.")
+		if self._devtools_url:
+			self._drain_stderr(stderr)
+			return
+
+		try:
+			self._raise_start_failure(output)
+		except TimeoutError:
+			if not retry:
+				raise
 			self._stop_chromium_process()
-			if workspace := getattr(self, "_memory_workspace", None):
-				workspace.cleanup()
-				self._memory_workspace = None
 			self.start_chromium_process(debug=self.debug_mode)
 			self._set_devtools_url(retry=False)
+
+	def _drain_stderr(self, stderr):
+		"""Keep reading chromium's stderr for the rest of its lifetime.
+
+		Nothing consumes it after the DevTools URL line, and a chatty chromium
+		(GPU fallback spam, broken resources) blocks on write once the ~64KB
+		pipe buffer fills, hanging the render."""
+		threading.Thread(target=stderr.read, daemon=True).start()
+
+	def _raise_start_failure(self, output):
+		"""Report why Chromium never handed us a DevTools URL, quoting its own stderr.
+
+		stderr reaching EOF races the process becoming reapable, so give a dead Chromium
+		a moment to be collected rather than misreporting it as a live one.
+		"""
+		try:
+			exit_code = self._chromium_process.wait(timeout=1)
+		except subprocess.TimeoutExpired:
+			exit_code = None
+		chromium_output = "".join(output).strip() or "<no output on stderr>"
+
+		if exit_code is None:
+			self._signal_chromium()
+			raise TimeoutError(
+				f"Chromium did not report a DevTools URL within {self.START_TIMEOUT}s. "
+				f"Raise `chromium_start_timeout` in site config if this machine is slow.\n"
+				f"Chromium output:\n{chromium_output}"
+			)
+
+		raise RuntimeError(
+			f"Chromium exited with code {exit_code} before reporting a DevTools URL.\n"
+			f"Chromium output:\n{chromium_output}"
+		)
 
 	def _close_browser(self):
 		"""
 		Close the headless Chromium browser.
 		"""
+		with ChromiumManager._lock:
+			self._close_browser_locked()
+
+	def _close_browser_locked(self):
 		if self._browsers:
-			frappe.log("Cannot close Chromium as there are active browser instances.")
+			frappe.logger("pdf").info("Cannot close Chromium as there are active browser instances.")
+			return
+		if getattr(self, "USE_PERSISTENT_CHROMIUM", False):
 			return
 		if self._chromium_process:
 			self._stop_chromium_process()
-		if workspace := getattr(self, "_memory_workspace", None):
-			workspace.cleanup()
-			self._memory_workspace = None
-		ChromePDFGenerator._instance = None
+		ChromiumManager._instance = None
 		self._chromium_process = None
 		self._devtools_url = None
-		frappe.log("Headless Chromium closed successfully.")
+		frappe.logger("pdf").info("Headless Chromium closed successfully.")
 
 	def detach_debug_browser(self):
 		"""
@@ -340,7 +394,7 @@ class ChromePDFGenerator:
 		the next PDF request starts with a fresh generator/process instead of reusing
 		the old debug session.
 		"""
-		ChromePDFGenerator._instance = None
+		ChromiumManager._instance = None
 		self._initialized = False
 		self._chromium_process = None
 		self._devtools_url = None

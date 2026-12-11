@@ -75,10 +75,9 @@ class PrintFormatBuilder {
 		watch(
 			() => this.$component.show_preview,
 			(value) => {
-				// the icon is the only affordance, so its tooltip carries the state.
-				// bootstrap caches the initial title in data-original-title, so set both
+				// the icon is the only affordance, so its tooltip carries the state
 				const label = value ? __("Hide Preview") : __("Show Preview");
-				$preview_btn.attr("title", label).attr("data-original-title", label);
+				$preview_btn.attr("aria-label", label).data("es-tooltip").set_text(label);
 			}
 		);
 	}
@@ -93,17 +92,21 @@ class PrintFormatBuilder {
 		);
 	}
 
+	flush() {
+		return this.$component.$store.draft.flush();
+	}
+
 	leave(navigate) {
-		this.$component.$store.draft
-			.flush()
-			.then(navigate, () =>
-				frappe.warn(
-					__("Unsaved changes"),
-					__("The latest changes could not be saved and will be lost if you leave."),
-					navigate,
-					__("Leave anyway")
-				)
-			);
+		this.flush().then(navigate, () => this.warn_unsaved(navigate));
+	}
+
+	warn_unsaved(proceed) {
+		frappe.warn(
+			__("Unsaved changes"),
+			__("The latest changes could not be saved and will be lost if you leave."),
+			proceed,
+			__("Leave anyway")
+		);
 	}
 
 	on_hide() {
@@ -120,7 +123,7 @@ class PrintFormatBuilder {
 					label: __("Back to the editor"),
 					action: () => {
 						frappe.hide_msgprint();
-						frappe.set_route("print-format-builder-beta", this.print_format);
+						frappe.set_route("print-format-builder", this.print_format);
 					},
 				},
 			});

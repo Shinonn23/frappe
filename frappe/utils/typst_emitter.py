@@ -8,7 +8,7 @@ column pruning — so the two renderers can never disagree on what a user is
 allowed to see. Typst receives only resolved data and geometry, never logic.
 
 Formats that use features Typst cannot express (raw HTML blocks, Jinja field
-templates, client-side barcodes, …) are refused by :func:`typst_blockers`;
+templates, …) are refused by :func:`typst_blockers`;
 they keep rendering through Chromium.
 """
 
@@ -20,7 +20,7 @@ import filetype
 import frappe
 from frappe import _
 from frappe.printing.fieldtypes import MERGE_IMAGE_FIELDTYPES, is_image_column
-from frappe.printing.layout import iter_nodes
+from frappe.printing.layout import iter_nodes, zone_repeats, zone_show_on
 from frappe.translate import get_parent_language
 from frappe.utils.html_utils import unescape_html
 from frappe.utils.jinja_globals import is_rtl
@@ -58,6 +58,12 @@ BLOCKER_FIELDTYPES = {
 	"Field Template": "Field Template block",
 }
 
+ZONE_PAGE_CONDITIONS = {
+	"first_page": "counter(page).get().first() == 1",
+	"last_page": "counter(page).get().first() == counter(page).final().first()",
+	"after_first_page": "counter(page).get().first() > 1",
+}
+
 PAGE_NUMBER_POSITIONS = {
 	"Top Left": ("header", "left"),
 	"Top Center": ("header", "center"),
@@ -65,6 +71,13 @@ PAGE_NUMBER_POSITIONS = {
 	"Bottom Left": ("footer", "left"),
 	"Bottom Center": ("footer", "center"),
 	"Bottom Right": ("footer", "right"),
+}
+
+PAGE_NUMBER_TOKEN = re.compile(r"\{(page|page_count)\}")
+# the semicolon ends the expression, so text right after a token such as "(" stays text
+PAGE_NUMBER_COUNTERS = {
+	"page": '#context counter(page).display("1");',
+	"page_count": "#context counter(page).final().first();",
 }
 
 RIGHT_ALIGNED_FIELDTYPES = frozenset({"Currency", "Float", "Int", "Percent"})
@@ -180,11 +193,7 @@ def typst_blockers(print_format, layout) -> list[str]:
 				styled_fields.append(node.get("label") or node.get("fieldname") or "?")
 		colors.extend(c for c in _unsafe_colors(node) if c not in colors)
 		fieldtype_reason = BLOCKER_FIELDTYPES.get(node.get("fieldtype"))
-		reason = (
-			(_(fieldtype_reason) if fieldtype_reason else None)
-			or _barcode_blocker(node, print_format)
-			or _image_blocker(node)
-		)
+		reason = (_(fieldtype_reason) if fieldtype_reason else None) or _image_blocker(node)
 		if reason and reason not in seen:
 			seen.add(reason)
 			blockers.append(reason)
@@ -198,23 +207,6 @@ def typst_blockers(print_format, layout) -> list[str]:
 def _list_names(names):
 	shown = ", ".join(names[:4])
 	return _("{0} and {1} more").format(shown, len(names) - 4) if len(names) > 4 else shown
-
-
-def _barcode_blocker(df, print_format):
-	"""Only QR renders server-side; JsBarcode formats need a browser."""
-	if df.get("fieldtype") != "Barcode":
-		return None
-	if df.get("custom"):
-		return None if df.get("barcode_format") == "QR" else _("Barcode that is not a QR code")
-	try:
-		meta_df = frappe.get_meta(print_format.doc_type).get_field(df.get("fieldname"))
-	except Exception:
-		meta_df = None
-	from frappe.utils.print_format_generator import is_qr_barcode_options
-
-	if meta_df and is_qr_barcode_options(meta_df.options):
-		return None
-	return _("Barcode that is not a QR code")
 
 
 def letterhead_blockers(lh) -> list[str]:
@@ -267,29 +259,11 @@ def has_typst_blocks(layout) -> bool:
 	)
 
 
-def typst_font_root() -> str:
-	import hashlib
-	import os
-	import stat
-
-	from frappe.integrations.doctype.google_cloud_storage_settings import storage as gcs_storage
-
-	if not gcs_storage.enabled():
-		return frappe.get_site_path("private", "files", "typst_fonts")
-	identity = f"{os.path.realpath(frappe.get_site_path())}\0{frappe.local.site}".encode()
-	root = os.path.join(gcs_storage.memory_directory(), "frappe-typst-" + hashlib.sha256(identity).hexdigest())
-	os.makedirs(root, mode=0o700, exist_ok=True)
-	info = os.lstat(root)
-	if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-		raise RuntimeError("Unsafe Typst font cache directory")
-	return root
-
-
 def typst_font_paths() -> list[str]:
 	"""Directories Typst loads fonts from — the site's cache plus system fonts."""
 	import os
 
-	path = typst_font_root()
+	path = frappe.get_site_path("private", "files", "typst_fonts")
 	return [os.path.abspath(path)] if os.path.isdir(path) else []
 
 
@@ -324,9 +298,7 @@ def compile_typst_source(source: str) -> bytes:
 
 	import typst
 
-	from frappe.integrations.doctype.google_cloud_storage_settings import storage as gcs_storage
-
-	with tempfile.TemporaryDirectory(dir=gcs_storage.memory_directory() if gcs_storage.enabled() else None) as tmp:
+	with tempfile.TemporaryDirectory() as tmp:
 		path = os.path.join(tmp, "main.typ")
 		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-security-file-traversal
 		with open(path, "w") as f:
@@ -337,6 +309,27 @@ def compile_typst_source(source: str) -> bytes:
 def font_family(font: str | None) -> str:
 	"""The family the print renders in — `print_format_font.css` falls back to Inter."""
 	return font if font and font != "Default" else DEFAULT_FONT
+
+
+def ensure_typst_fonts(family: str | None):
+	"""Fetch the format's Google Font as TTFs into the site's font cache.
+
+	Best-effort: offline or unknown families log once and Typst falls back to
+	its bundled font instead of failing the print. Only a font the format asks
+	for is fetched here; the default is queued, so no print waits on it."""
+	if family and family != "Default":
+		return fetch_typst_font(family)
+	if _font_cache_path(DEFAULT_FONT):
+		return
+	try:
+		frappe.enqueue(
+			"frappe.utils.typst_emitter.fetch_typst_font",
+			family=DEFAULT_FONT,
+			job_id=f"typst-font-{DEFAULT_FONT}",
+			deduplicate=True,
+		)
+	except Exception:
+		frappe.log_error(title=f"Typst font fetch could not be queued: {DEFAULT_FONT}")
 
 
 def _font_cache_path(family: str) -> str | None:
@@ -350,20 +343,15 @@ def _font_cache_path(family: str) -> str | None:
 	return path if os.path.isdir(path) and os.listdir(path) else None
 
 
-def ensure_typst_fonts(family: str | None):
-	"""Fetch the format's Google Font as TTFs into the site's font cache.
-
-	Best-effort: offline or unknown families log once and Typst falls back to
-	its bundled font instead of failing the print."""
+def fetch_typst_font(family: str):
 	import os
 
-	family = font_family(family)
 	safe_family = re.sub(r"[^A-Za-z0-9 _-]", "", family).replace(" ", "_")
 	if not safe_family:
 		return
 	import time
 
-	root = typst_font_root()
+	root = frappe.get_site_path("private", "files", "typst_fonts")
 	target = os.path.join(root, safe_family)
 	if os.path.isdir(target) and os.listdir(target):
 		return
@@ -501,17 +489,48 @@ def _fr_widths(columns) -> list[str]:
 
 
 def _list_markers(value: str) -> str:
-	"""Numbers `<ol>` items and bullets `<ul>` ones, the way the browser draws them.
+	"""Numbers `<ol>` items and bullets `<ul>` ones, the way the browser draws them;
+	Quill's `data-list` and `ql-indent-N` pick the marker, its counter and indent.
 
 	Innermost lists are marked first so a nested list does not take its items
 	from the list around it."""
 
+	def number(n, level):
+		if level % 3 == 1:
+			letters = ""
+			while n:
+				n, rest = divmod(n - 1, 26)
+				letters = chr(97 + rest) + letters
+			return letters
+		if level % 3 == 2:
+			numerals = ""
+			for size, numeral in zip(
+				(1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1),
+				("m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"),
+				strict=True,
+			):
+				count, n = divmod(n, size)
+				numerals += numeral * count
+			return numerals
+		return str(n)
+
 	def mark(match):
-		body = match.group(2)
-		if match.group(1).lower() == "ol":
-			items = re.split(r"<li[^>]*>", body, flags=re.I)[1:]
-			return "\n" + "".join(f"<x-li>{i}. {item}" for i, item in enumerate(items, 1))
-		return "\n" + re.sub(r"<li[^>]*>", "<x-li>\u2022 ", body, flags=re.I)
+		default = "ordered" if match.group(1).lower() == "ol" else "bullet"
+		counters = [0] * 9
+		items = []
+		for tag, item in re.findall(r"(<li\b[^>]*>)((?:(?!<li\b).)*)", match.group(2), flags=re.I | re.S):
+			kind = re.search(r'data-list="([^"]*)"', tag)
+			kind = kind.group(1) if kind else default
+			level = re.search(r"ql-indent-([1-8])", tag)
+			level = int(level.group(1)) if level else 0
+			counters[level + 1 :] = [0] * (8 - level)
+			if kind == "ordered":
+				counters[level] += 1
+				marker = number(counters[level], level) + "."
+			else:
+				marker = {"checked": "\u2611", "unchecked": "\u2610"}.get(kind, "\u2022")
+			items.append("<x-li>" + "\u2003\u2002" * level + f"{marker} {item}")
+		return "\n" + "".join(items)
 
 	pattern = re.compile(r"<(ol|ul)[^>]*>((?:(?!<[ou]l[^>]*>).)*?)</\1>", re.I | re.S)
 	while True:
@@ -532,7 +551,11 @@ def _text_value(html_ish: str) -> str:
 	value = re.sub(r"</(p|div|tr|li|h[1-6])>[ \t]*\n?", "\n", value, flags=re.I)
 	value = re.sub(r"</t[dh]>(?=<t[dh])", " ", value, flags=re.I)
 	value = frappe.utils.strip_html(value)
-	return unescape_html(value).strip()
+	return re.sub(r"^[^\S\u2002\u2003]+", "", unescape_html(value).rstrip())
+
+
+def _ltr_email(value: str, df) -> str:
+	return f"\u2066{value}\u2069" if value and df and df.get("options") == "Email" else value
 
 
 class TypstEmitter:
@@ -556,7 +579,7 @@ class TypstEmitter:
 		lh_header = self._letterhead_image(lh, "header")
 		if lh_header:
 			self.header_src = "\n".join(p for p in (lh_header, self.header_src) if p)
-		parts = []
+		parts = [self._document_status()]
 		for s in self.layout.get("sections") or []:
 			body = self._section(s)
 			parts += [body, self._page_break(s, body)]
@@ -566,6 +589,18 @@ class TypstEmitter:
 		lh_footer = self._letterhead_image(lh, "footer")
 		if lh_footer:
 			self.footer_src = "\n".join(p for p in (self.footer_src, lh_footer) if p)
+
+	def _document_status(self) -> str:
+		print_settings = getattr(self.generator, "print_settings", None) or frappe.get_cached_doc(
+			"Print Settings"
+		)
+		if self.doc.meta.is_submittable and self.doc.docstatus == 0 and print_settings.add_draft_heading:
+			status = _("DRAFT")
+		elif self.doc.meta.is_submittable and self.doc.docstatus == 2:
+			status = _("CANCELLED")
+		else:
+			return ""
+		return f"#block(width: 100%, below: 5mm, align(center, text(size: 1.1em, weight: 500, {q(status)})))"
 
 	def _letterhead_image(self, lh, side) -> str:
 		if not lh:
@@ -625,12 +660,13 @@ class TypstEmitter:
 		header/footer slots (repeated on every page, like Chromium's repeating
 		frame) and the margins grow by their measured heights."""
 		self.prepare()
-		in_page_header = bool(repeat_header_footer and self.header_src)
-		in_page_footer = bool(repeat_header_footer and self.footer_src)
+		in_page_header = bool(zone_repeats(self.layout, "header", repeat_header_footer) and self.header_src)
+		in_page_footer = bool(zone_repeats(self.layout, "footer", repeat_header_footer) and self.footer_src)
 		lines = [
+			f"#set document(title: {q(f'{self.doc.doctype}: {self.doc.name}')})",
 			self._page_setup(
-				header_zone=self.header_src if in_page_header else None,
-				footer_zone=self.footer_src if in_page_footer else None,
+				header_zone=self._on_its_pages("header", self.header_src) if in_page_header else None,
+				footer_zone=self._on_its_pages("footer", self.footer_src) if in_page_footer else None,
 				header_height_pt=header_height_pt,
 				footer_height_pt=footer_height_pt,
 			),
@@ -644,6 +680,10 @@ class TypstEmitter:
 			lines.append(self.footer_src)
 		return "\n".join(line for line in lines if line), self.assets
 
+	def _on_its_pages(self, kind: str, source: str) -> str:
+		condition = ZONE_PAGE_CONDITIONS.get(zone_show_on(self.layout, kind))
+		return f"#context if {condition} [{source}]" if condition else source
+
 	def _page_setup(self, header_zone=None, footer_zone=None, header_height_pt=0, footer_height_pt=0) -> str:
 		pf = self.print_format
 		top = self._margin_mm("top")
@@ -656,7 +696,8 @@ class TypstEmitter:
 			f"right: {self._margin_mm('right')}mm)"
 		)
 		page_width, page_height = self._page_size_mm()
-		args = [f"width: {page_width}mm", f"height: {page_height}mm", f"margin: {margins}"]
+		height = "auto" if self.generator.page_options().get("fit-height") else f"{page_height}mm"
+		args = [f"width: {page_width}mm", f"height: {height}", f"margin: {margins}"]
 		background = self._page_background()
 		if background:
 			args.append(f"background: {background}")
@@ -731,7 +772,10 @@ class TypstEmitter:
 		if not columns:
 			return ""
 		shrink = section.get("justify") in SHRINK_JUSTIFY
-		rendered = [self._column(section, c, shrink=shrink) for c in columns]
+		rendered = [
+			self._column(section, c, shrink=shrink, first_column=i == 0, last_column=i == len(columns) - 1)
+			for i, c in enumerate(columns)
+		]
 		rendered_columns = [body for body, _printed in rendered]
 		if not any(rendered_columns):
 			return ""
@@ -848,25 +892,30 @@ class TypstEmitter:
 			pad = pt(section.get("cell_padding"), 8)
 			# both HTML surfaces force gap to 0 in bordered mode — spacing comes
 			# from the cell padding on either side of the divider
-			gutter = pad
 			rule = "none" if section.get("grid_borders") == "rows" else hairline(section.get("border_color"))
 			divided = [cells[0]]
 			for cell in cells[1:]:
-				divided.append(f"grid.cell(stroke: (left: {rule}), inset: (left: {pad}pt))" + cell)
+				divided.append(f"grid.cell(stroke: (left: {rule}))" + cell)
 			return (
-				f"#pad(y: -{pad}pt, grid(columns: ({', '.join(widths)}), column-gutter: {gutter}pt, inset: (y: {pad}pt), align: top,\n"
+				f"#pad(x: -{pad}pt, y: -{pad}pt, grid(columns: ({', '.join(widths)}), inset: {pad}pt, align: top,\n"
 				+ ",\n".join(divided)
 				+ "))"
 			)
+		# HTML columns carry 15px of padding on either side of the gap
 		return (
-			f"#grid(columns: ({', '.join(widths)}), column-gutter: {gap_pt}pt, align: top,\n"
+			f"#grid(columns: ({', '.join(widths)}), column-gutter: {gap_pt + pt(30)}pt, align: top,\n"
 			+ ",\n".join(cells)
 			+ ")"
 		)
 
-	def _column(self, section, column, shrink=False) -> str:
+	def _column(self, section, column, shrink=False, first_column=False, last_column=False) -> str:
 		rendered = [(df, self._field(section, df)) for df in column.get("fields") or []]
 		rendered = [(df, body) for df, body in rendered if body]
+		padding = section.get("padding") if section.get("field_borders") else None
+		if padding:
+			left = pt(padding.get("left")) if first_column else 0
+			right = pt(padding.get("right")) if last_column else 0
+			rendered = [(df, f"#pad(left: {left}pt, right: {right}pt)[{body}]") for df, body in rendered]
 		parts = [body for _, body in rendered]
 		if not parts:
 			return "", False
@@ -882,6 +931,8 @@ class TypstEmitter:
 			body = parts[0]
 		else:
 			body = "#stack(spacing: 8pt,\n" + ",\n".join(f"[{p}]" for p in parts) + ")"
+		if padding:
+			body = f"#pad(top: {pt(padding.get('top'))}pt, bottom: {pt(padding.get('bottom'))}pt)[{body}]"
 		return (self._shrink_to_content(rendered, body) if shrink else body), printed
 
 	def _is_placeholder(self, df) -> bool:
@@ -947,6 +998,7 @@ class TypstEmitter:
 
 	def _field_body(self, section, df) -> str:
 		fieldtype = df.get("fieldtype") or "Data"
+		in_zone = section is self.layout.get("header") or section is self.layout.get("footer")
 		if fieldtype == "Typst":
 			return self._typst_block(df)
 		if fieldtype == "Divider":
@@ -955,7 +1007,6 @@ class TypstEmitter:
 			height = frappe.utils.flt(df.get("height")) or 13
 			return f"#v({pt(height)}pt)"
 		if fieldtype == "Table":
-			in_zone = section is self.layout.get("header") or section is self.layout.get("footer")
 			return self._table(df, keep_together=section.get("keep_together") or in_zone)
 		if fieldtype == "Barcode":
 			return self._barcode(df)
@@ -973,14 +1024,18 @@ class TypstEmitter:
 		if fieldtype == "Repeater":
 			return self._repeater(df)
 		if fieldtype == "Static Text":
-			return self._static_text(df)
+			return self._static_text(df, in_zone)
 		return self._data_field(section, df)
 
-	def _static_text(self, df) -> str:
-		text = (df.get("text") or "").strip()
+	def _static_text(self, df: dict, in_zone: bool = False) -> str:
+		text = (df.get("_text") if "_text" in df else _(df.get("text") or "")).strip()
 		if not text:
 			return ""
-		out = self._text_props(df, typst_escape(_(text)).replace("\n", " \\\n"))
+		parts = PAGE_NUMBER_TOKEN.split(text) if in_zone else [text]
+		markup = "".join(
+			PAGE_NUMBER_COUNTERS[part] if i % 2 else typst_escape(part) for i, part in enumerate(parts)
+		)
+		out = self._text_props(df, markup.replace("\n", " \\\n"))
 		if df.get("align") in ("center", "right"):
 			out = f"#align({df['align']})[{out}]"
 		return out
@@ -999,7 +1054,7 @@ class TypstEmitter:
 
 	def _formatted_value(self, df):
 		if df.get("fieldtype") == "Linked Field" or df.get("_value") is not None:
-			return _text_value(df.get("_value") or "")
+			return _ltr_email(_text_value(df.get("_value") or ""), df)
 		fieldname = df.get("fieldname")
 		if not fieldname:
 			return ""
@@ -1011,7 +1066,7 @@ class TypstEmitter:
 			return _("Yes") if frappe.utils.cint(value) else _("No")
 		if df.get("fieldtype") == "Attach":
 			return frappe.utils.cstr(value).rsplit("/", 1)[-1]
-		return _text_value(self.doc.get_formatted(fieldname))
+		return _ltr_email(_text_value(self.doc.get_formatted(fieldname)), df)
 
 	def _label_color(self, df=None) -> str:
 		return (
@@ -1090,6 +1145,9 @@ class TypstEmitter:
 	def _read_site_file(self, src: str) -> bytes | None:
 		import base64
 		import os
+		from urllib.parse import parse_qs, unquote, urlsplit
+
+		from frappe.core.doctype.file.utils import find_file_by_url
 
 		if src.startswith("data:"):
 			try:
@@ -1098,42 +1156,17 @@ class TypstEmitter:
 				return None
 		if src.startswith(("http://", "https://")):
 			return None
-		src = src.split("?", 1)[0]
-		from frappe.integrations.doctype.google_cloud_storage_settings import storage as gcs_storage
-
+		url = urlsplit(src)
+		src, fid = unquote(url.path), parse_qs(url.query).get("fid", [None])[0]
+		if "\0" in src:
+			return None
 		if src.startswith("/private/files/"):
-			if gcs_storage.enabled():
-				from google.api_core.exceptions import NotFound, PreconditionFailed
-
-				from frappe.core.doctype.file.utils import find_file_by_url
-
-				file = find_file_by_url(src)
-				if not file:
-					return None
-				try:
-					if src not in (file.file_url, file.thumbnail_url):
-						entry = gcs_storage.private_thumbnail(src)
-						if not entry or entry.source_file != file.name:
-							return None
-						content, generation = gcs_storage.read_versioned(src)
-						return content if str(generation) == str(entry.generation) else None
-					return gcs_storage.read(src)
-				except (NotFound, PreconditionFailed, ValueError):
-					return None
 			# private files are permission-gated through the File doctype — the
 			# browser path enforces this over HTTP, so the direct read must too
-			file_names = frappe.get_all("File", filters={"file_url": src}, pluck="name")
-			if not any(frappe.has_permission("File", doc=name, ptype="read") for name in file_names):
+			if frappe.session.user == "Guest" or not find_file_by_url(src):
 				return None
 			root, rel = frappe.get_site_path("private", "files"), src[len("/private/files/") :]
 		elif src.startswith("/files/"):
-			if gcs_storage.enabled():
-				from werkzeug.exceptions import NotFound
-
-				try:
-					return gcs_storage.read_public(src)
-				except NotFound:
-					return None
 			root, rel = frappe.get_site_path("public", "files"), src[len("/files/") :]
 		elif src.startswith("/assets/"):
 			# each app's assets are a symlink into the app, so contain within the app
@@ -1158,7 +1191,17 @@ class TypstEmitter:
 			with open(path, "rb") as f:
 				return f.read()
 		except OSError:
-			return None
+			if src.startswith("/assets/"):
+				return None
+			from urllib.parse import quote, urlencode
+
+			from frappe.utils.chromium.page import read_local_resource
+
+			url = quote(src)
+			if fid:
+				url += "?" + urlencode({"fid": fid})
+			stored = read_local_resource(url)
+			return base64.b64decode(stored[0]) if stored else None
 
 	@staticmethod
 	def _dimension(width) -> str | None:
@@ -1232,15 +1275,14 @@ class TypstEmitter:
 		return _aligned(f'#image("{name}", width: {width})', df.get("align"))
 
 	def _barcode(self, df) -> str:
-		data_uri = df.get("_qr_data_uri")
-		if not data_uri:
-			return ""
-		data = self._read_site_file(data_uri)
-		if data is None:
+		data_uri = df.get("_barcode_data_uri")
+		data = self._read_site_file(data_uri) if data_uri else None
+		if not data:
 			return ""
 		name = self._asset("svg", data)
-		width = self._dimension(df.get("width")) or "35mm"
-		return _aligned(f'#image("{name}", width: {width})', df.get("align"))
+		width = self._dimension(df.get("width")) or ("35mm" if df.get("barcode_format") == "QR" else None)
+		image = f'#image("{name}", width: {width})' if width else f'#image("{name}")'
+		return _aligned(image, df.get("align"))
 
 	def _rating(self, df) -> str:
 		total = frappe.utils.cint(df.get("options")) or 5
@@ -1276,7 +1318,8 @@ class TypstEmitter:
 					if not isinstance(tok, dict):
 						continue
 					if tok.get("t") == "f":
-						parts.append(_text_value(row.get_formatted(tok.get("v"))))
+						value = _text_value(row.get_formatted(tok.get("v")))
+						parts.append(_ltr_email(value, row.meta.get_field(tok.get("v"))))
 					else:
 						parts.append(str(tok.get("v") or ""))
 				text = "".join(parts)
@@ -1405,6 +1448,7 @@ class TypstEmitter:
 				value = _text_value("" if raw is None else str(raw))
 				if not value.strip():
 					continue
+				value = _ltr_email(value, row.meta.get_field(fieldname))
 				label = ""
 				if mf.get("show_label"):
 					doctype = row.get("doctype")
@@ -1436,7 +1480,7 @@ class TypstEmitter:
 				return f"#grid(columns: (auto, 1fr), column-gutter: 6pt, align: top, [{thumb}], [{body}])"
 			return body
 		fieldname = col.get("fieldname")
-		if not fieldname:
+		if not fieldname or col.get("fieldtype") == "Blank":
 			return ""
 		if fieldname == "idx":
 			return f"#text({q(row.get('idx'))})"
@@ -1447,7 +1491,9 @@ class TypstEmitter:
 			if not name:
 				return ""
 			return f'#box(width: 100%, height: 75pt)[#image("{name}", width: 100%, height: 100%, fit: "contain")]'
-		return f"#text({q(_text_value(format_field_value(row, col)))})"
+		email_df = col if col.get("options") else getattr(row, "meta", None) and row.meta.get_field(fieldname)
+		value = _ltr_email(_text_value(format_field_value(row, col)), email_df)
+		return f"#text({q(value)})"
 
 	def _table_thumb(self, row, col, img_fn, merged) -> str:
 		size = pt(frappe.utils.cint(col.get("image_size")), 40)

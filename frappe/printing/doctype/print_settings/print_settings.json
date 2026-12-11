@@ -62,6 +62,14 @@
    "label": "Print the PDF"
   },
   {
+   "default": "PlutoPrint",
+   "description": "PlutoPrint is light and fast. Formats that use JavaScript or CSS grid print with chrome.",
+   "fieldname": "pdf_generator",
+   "fieldtype": "Select",
+   "label": "PDF Generator",
+   "options": "chrome\nPlutoPrint"
+  },
+  {
    "fieldname": "column_break_4",
    "fieldtype": "Column Break"
   },
@@ -184,14 +192,6 @@
    "label": "PDF Page Width (in mm)"
   },
   {
-   "default": "chrome",
-   "description": "wkhtmltopdf is deprecated and will be removed in version 17. Chrome is the supported renderer.",
-   "fieldname": "pdf_generator",
-   "fieldtype": "Select",
-   "label": "PDF Generator",
-   "options": "wkhtmltopdf\nchrome\nPlutoPrint"
-  },
-  {
    "default": "100",
    "description": "Maximum number of documents that can be combined into a single bulk PDF export.",
    "fieldname": "max_bulk_print_docs",
@@ -212,7 +212,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-10-28 12:00:00.000000",
+ "modified": "2026-10-25 12:17:11.871169",
  "modified_by": "Administrator",
  "module": "Printing",
  "name": "Print Settings",

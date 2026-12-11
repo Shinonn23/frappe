@@ -7,6 +7,8 @@ from frappe.model.document import Document
 
 
 class NetworkPrinterSettings(Document):
+	_DOCTYPE_NAME = "Network Printer Settings"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -20,8 +22,8 @@ class NetworkPrinterSettings(Document):
 		server_ip: DF.Data
 	# end: auto-generated types
 
-	@frappe.whitelist()
-	def get_printers_list(self, ip: str = "127.0.0.1", port: int = 631):
+	@frappe.whitelist(methods=["GET", "POST"])
+	def get_printers_list(self):
 		self.check_permission("write")
 		printer_list = []
 		try:
@@ -50,6 +52,6 @@ class NetworkPrinterSettings(Document):
 		return printer_list
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_network_printer_settings():
 	return frappe.db.get_list("Network Printer Settings", pluck="name")

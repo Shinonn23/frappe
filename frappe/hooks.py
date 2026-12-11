@@ -133,7 +133,6 @@ pdf_generator = [
 	"frappe.utils.pdf.get_chrome_pdf",
 	"frappe.utils.pdf.get_plutoprint_pdf",
 	"frappe.utils.print_format_generator.get_typst_pdf",
-	"frappe.utils.weasyprint.get_weasyprint_pdf",
 ]
 # permissions
 

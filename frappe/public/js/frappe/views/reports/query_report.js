@@ -1764,13 +1764,13 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 		return { html, format };
 	}
 
-	download_pdf_from_server(print_settings, format) {
+	download_pdf_from_server(print_settings, format, in_background = false) {
 		const filters = this.get_filter_values(true);
 		let applied_filters = null;
 		if (print_settings.include_filters) {
 			applied_filters = {};
 			for (const [fieldname, value] of Object.entries(filters)) {
-				const docfield = frappe.query_report.get_filter(fieldname).df;
+				const docfield = this.get_filter(fieldname).df;
 				if (frappe.utils.is_empty(value) || docfield.hidden_due_to_dependency) continue;
 
 				applied_filters[__(docfield.label, null, docfield.parent)] =
@@ -1790,29 +1790,32 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 			visible_idx = [];
 		}
 
-		frappe.download_report_pdf(
-			{
-				report_name: this.report_name,
-				filters,
-				orientation: print_settings.orientation,
-				print_format: format.print_format,
-				letterhead: print_settings.with_letter_head
-					? print_settings.letter_head_name
+		const args = {
+			report_name: this.report_name,
+			filters,
+			orientation: print_settings.orientation,
+			print_format: format.print_format,
+			letterhead: print_settings.with_letter_head ? print_settings.letter_head_name : null,
+			no_letterhead: print_settings.with_letter_head ? 0 : 1,
+			columns:
+				format.type === "grid"
+					? this.get_columns_for_print(print_settings, format).map(
+							(column) => column.fieldname
+					  )
 					: null,
-				no_letterhead: print_settings.with_letter_head ? 0 : 1,
-				columns:
-					format.type === "grid"
-						? this.get_columns_for_print(print_settings, format).map(
-								(column) => column.fieldname
-						  )
-						: null,
-				visible_idx,
-				custom_columns: this.custom_columns,
-				applied_filters,
-				ignore_prepared_report: this.ignore_prepared_report ? 1 : 0,
-			},
-			this.get_pdf_filename()
-		);
+			visible_idx,
+			custom_columns: this.custom_columns,
+			applied_filters,
+			ignore_prepared_report: this.ignore_prepared_report ? 1 : 0,
+		};
+		if (in_background) {
+			frappe.call({
+				method: "frappe.utils.print_format.download_report_pdf",
+				args: { ...args, in_background: 1 },
+			});
+		} else {
+			frappe.download_report_pdf(args, this.get_pdf_filename());
+		}
 	}
 
 	async build_print_opts(print_settings, format) {
@@ -1901,6 +1904,7 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 		const r = await frappe.call({
 			method: "frappe.desk.query_report.get_print_format_data",
 			args: { print_format },
+			type: "GET",
 		});
 		if (!r?.message) return null;
 		const { html, css, print_format_type } = r.message;
@@ -1941,9 +1945,12 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 		}
 
 		try {
-			const r = await frappe.call("frappe.utils.print_format.render_letterhead_for_print", {
-				letterhead: print_settings.letter_head_name,
-				doc: doc_context,
+			const r = await frappe.call({
+				method: "frappe.utils.print_format.render_letterhead_for_print",
+				args: {
+					letterhead: print_settings.letter_head_name,
+					doc: doc_context,
+				},
 			});
 			if (r.message) {
 				print_settings.letter_head = r.message;
@@ -1959,7 +1966,7 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 
 		return Object.keys(applied_filters)
 			.map((fieldname) => {
-				const docfield = frappe.query_report.get_filter(fieldname).df;
+				const docfield = this.get_filter(fieldname).df;
 				const value = applied_filters[fieldname];
 
 				if (frappe.utils.is_empty(value) || docfield.hidden_due_to_dependency) {
@@ -2086,7 +2093,8 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 						args,
 					});
 				} else {
-					open_url_post(frappe.request.url, args);
+					const { cmd, ...params } = args;
+					open_url_post(`/api/method/${cmd}`, params);
 				}
 				this.export_dialog.hide();
 			}
@@ -2101,7 +2109,7 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 		const applied_filters = {};
 
 		for (const [key, value] of Object.entries(filters)) {
-			const df = frappe.query_report.get_filter(key).df;
+			const df = this.get_filter(key).df;
 			if (!df.hidden_due_to_dependency) {
 				applied_filters[df.label] =
 					df.fieldtype === "Check" ? this.boolean_labels[cint(value)] : value;
@@ -2147,6 +2155,7 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 			let totalRow = this.datatable.bodyRenderer.getTotalRow().reduce((row, cell) => {
 				row[cell.column.id] = cell.content;
 				row.is_total_row = true;
+				row._is_report_total = true;
 				return row;
 			}, {});
 			if (!totalRow?.currency && rows[0]?.currency) {

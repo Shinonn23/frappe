@@ -120,6 +120,14 @@ def allows_internal_print_urls() -> bool:
 	return bool(frappe.get_common_site_config(cached=True).get("allow_internal_print_urls"))
 
 
+def get_browser_context_params() -> dict:
+	params = {"disposeOnDetach": True}
+	if not allows_internal_print_urls():
+		# Fetch interception answers every request the page needs, so the browser gets no network of its own.
+		params.update(proxyServer="http://127.0.0.1:1", proxyBypassList="<-loopback>")
+	return params
+
+
 def read_external_resource(
 	url: str,
 	max_size: int,
@@ -263,7 +271,7 @@ class Page:
 			"Target.createTarget", {"url": "", "browserContextId": browser_context_id}
 		)
 		if error:
-			frappe.log_error(title="Error creating new page:", message=f"{error}")
+			raise RuntimeError(f"Error creating new page: {error}")
 
 		self.target_id = result["targetId"]
 		self.type = page_type
@@ -273,12 +281,12 @@ class Page:
 		if error:
 			raise RuntimeError(f"Error attaching to target: {error}")
 		self.session_id = result["sessionId"]
-		# shorter than a job's default 5 minute limit
-		self.send("Page.enable", timeout=120)
+		self.send("Page.enable")
 		self.frame_id = None
 		self.get_frame_id_on_demand()
 		self.set_media_emulation("print")
 		self.set_cookies()
+		self.block_external_requests = False
 
 	# TODO: make send to return future and don't wait for it by default.
 	def send(self, method, params=None, return_future=False, timeout=None):
@@ -381,6 +389,7 @@ class Page:
 				"value": frappe.session.sid,
 				"domain": domain,
 				"sameSite": "Strict",
+				"httpOnly": True,
 			}
 			_result, error = self.send("Network.enable")
 			if error:
@@ -414,6 +423,8 @@ class Page:
 
 		def intercept_and_fulfill():
 			self.session.wait_for_event(event)
+			if not event[1].done() or event[1].cancelled():
+				raise RuntimeError("Timed out waiting for the page navigation request")
 			self.send(
 				"Fetch.fulfillRequest",
 				{"requestId": event[1].result(), "responseCode": 200},
@@ -434,7 +445,7 @@ class Page:
 				data["request_id"] = params["requestId"]
 				url = params["request"]["url"]
 
-				if isinstance(url, str) and get_origin(url) == get_origin(get_host_url()):
+				if isinstance(url, str) and url.startswith(get_host_url()):
 					if resource := read_local_resource(url):
 						content, content_type = resource
 						self.send(
@@ -461,6 +472,13 @@ class Page:
 							return_future=True,
 						)
 						return
+				elif self.block_external_requests:
+					self.send(
+						"Fetch.failRequest",
+						{"requestId": data["request_id"], "errorReason": "BlockedByClient"},
+						return_future=True,
+					)
+					return
 				elif url.startswith(("http://", "https://")) and not allows_internal_print_urls():
 					self.fulfill_external_request(data["request_id"], params["request"])
 					return
@@ -546,14 +564,15 @@ class Page:
 			# retry if error in 500ms for 3 times (just safe guard as i had few edge cases where it failed).
 			# waiting for network is still slower than this.
 			for _i in range(3):
-				print(f"Error evaluating expression: {error}. Retrying in 500ms")
 				time.sleep(0.5)
 				result, error = self.send(
 					"Runtime.evaluate", {"expression": expression, "awaitPromise": await_promise}
 				)
 				if not error:
 					break
-			raise RuntimeError(f"Error evaluating expression: {error}")
+			if error:
+				self.send("Runtime.disable")
+				raise RuntimeError(f"Error evaluating expression: {error}")
 
 		self.send("Runtime.disable")
 		return result
@@ -600,6 +619,15 @@ class Page:
 		if not self.is_print_designer:
 			selector = ".wrapper"
 
+		# Primary: use the wrapper's own getBoundingClientRect().height.
+		# With display:flow-root on .wrapper (chrome_pdf_header_footer.html) the BFC
+		# guarantees floated children are included in the layout height, so this is
+		# the correct rendered height.
+		#
+		# Fallback (height==0, e.g. unusual letterhead that defeats display:flow-root):
+		# walk in-flow descendants and return the farthest bottom edge.
+		# Absolutely/fixed-positioned descendants are skipped so they can't
+		# inflate the measurement beyond the actual visual content.
 		js = f"""(function() {{
 			var wrapper = document.querySelector('{selector}');
 			if (!wrapper) return 0;
@@ -619,7 +647,8 @@ class Page:
 		try:
 			result = self.evaluate(js)
 			height = result.get("result", {}).get("value", 0) or 0
-		except RuntimeError:
+		except Exception:
+			# Fallback to DOM.getBoxModel if JS evaluation fails entirely
 			try:
 				self.send("DOM.enable")
 				doc_result, _err = self.send("DOM.getDocument")
@@ -682,6 +711,10 @@ class Page:
 		if error:
 			raise RuntimeError(f"Error setting device metrics: {error}")
 
+	def get_content_width(self):
+		result = self.evaluate("document.documentElement.scrollWidth")
+		return (result or {}).get("result", {}).get("value") or 0
+
 	def get_content_height(self):
 		result = self.evaluate(
 			"""(() => {
@@ -719,13 +752,19 @@ class Page:
 		return self.get_pdf_from_stream(result["stream"], raw)
 
 	def get_pdf_stream_id(self):
+		# wait for the send task to complete; its result is the response future
 		self.session.wait_for_event(self.wait_for_pdf)
+		if not self.wait_for_pdf.done() or self.wait_for_pdf.cancelled():
+			raise RuntimeError("Timed out sending Page.printToPDF")
 		response_future = self.wait_for_pdf.result()
+		# the task resolves when the command is *sent*, so also wait for the
+		# Page.printToPDF response before reading the stream handle
 		self.session.wait_for_event(response_future, timeout=30)
 		if not response_future.done() or response_future.cancelled():
 			raise RuntimeError("Timed out waiting for the Page.printToPDF response")
 		response = response_future.result()
-		return response["result"]["stream"]
+		stream_id = response["result"]["stream"]
+		return stream_id
 
 	def get_pdf_from_stream(self, stream_id, raw=False):
 		from io import BytesIO
@@ -761,8 +800,7 @@ class Page:
 		return PdfReader(BytesIO(pdf_data))
 
 	def close(self):
-		# neither command waits for the page's content, so a shorter limit is safe
-		self.send("Fetch.disable", timeout=120)
-		_result, error = self.send("Target.closeTarget", {"targetId": self.target_id}, timeout=120)
+		self.send("Fetch.disable")
+		_result, error = self.send("Target.closeTarget", {"targetId": self.target_id})
 		if error:
 			raise RuntimeError(f"Error closing target: {error}")

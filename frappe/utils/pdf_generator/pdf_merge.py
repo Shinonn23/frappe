@@ -3,7 +3,6 @@ class PDFTransformer:
 		self.browser = browser
 		self.body_pdf = browser.body_pdf
 		self.is_print_designer = browser.is_print_designer
-		self.encrypt_password = self.browser.options.get("password", None)
 		self._set_header_pdf()
 		self._set_footer_pdf()
 		if not self.header_pdf and not self.footer_pdf:
@@ -31,9 +30,20 @@ class PDFTransformer:
 		footer = self.footer_pdf
 
 		if not header and not footer:
-			if self.encrypt_password:
-				return self._encrypt_raw(body)
+			if output:
+				from io import BytesIO
+
+				from pypdf import PdfReader
+
+				reader = PdfReader(BytesIO(body))
+				first_new_page = len(output.pages)
+				output.append_pages_from_reader(reader)
+				self.resolve_internal_links(output, reader, first_new_page)
+				return output
 			return body
+
+		if not output:
+			body = PdfWriter(clone_from=body)
 
 		body_height = body.pages[0].mediabox.top
 		body_transform = header_height = footer_height = 0
@@ -93,27 +103,44 @@ class PDFTransformer:
 				else:
 					p.merge_page(footer.pages[0])
 
-		writer = output or PdfWriter()
-		first_new_page = len(writer.pages)
-		writer.append_pages_from_reader(body)
+		if output:
+			writer = output
+			first_new_page = len(writer.pages)
+			writer.append_pages_from_reader(body)
+		else:
+			writer = body
+			first_new_page = 0
 		for page in writer.pages[first_new_page:]:
 			page.compress_content_streams()
-		if output:
-			return output
-		if self.encrypt_password:
-			writer.encrypt(self.encrypt_password)
+		self.resolve_internal_links(writer, body, first_new_page, body_transform)
+		if not output:
+			writer.root_object.pop("/Dests", None)
+			writer.root_object.get("/Names", {}).pop("/Dests", None)
 
-		return self.get_file_data_from_writer(writer)
+		return output or self.get_file_data_from_writer(writer)
 
-	def _encrypt_raw(self, body):
-		from io import BytesIO
+	@staticmethod
+	def resolve_internal_links(writer, reader, first_new_page, ty=0):
+		from pypdf.generic import ArrayObject, FloatObject, NameObject
 
-		from pypdf import PdfReader, PdfWriter
-
-		writer = PdfWriter()
-		writer.append_pages_from_reader(PdfReader(BytesIO(body)))
-		writer.encrypt(self.encrypt_password)
-		return self.get_file_data_from_writer(writer)
+		destinations = reader.named_destinations
+		for page in writer.pages[first_new_page:]:
+			for annotation in page.get("/Annots", []):
+				annotation = annotation.get_object()
+				name = annotation.get("/Dest")
+				if not isinstance(name, str) or name not in destinations:
+					continue
+				destination = destinations[name]
+				target = writer.pages[first_new_page + reader.get_destination_page_number(destination)]
+				annotation[NameObject("/Dest")] = ArrayObject(
+					[
+						target.indirect_reference,
+						destination.typ,
+						destination.left,
+						FloatObject(destination.top + ty),
+						destination.zoom,
+					]
+				)
 
 	def _transform(self, page, page_top, ty):
 		from pypdf.generic import FloatObject

@@ -1,6 +1,6 @@
 <template>
 	<div class="pfb-settings">
-		<InspectorSection :label="__('Typography')">
+		<InspectorSection :label="__('Text')">
 			<InspectorRow :label="__('Font')">
 				<Autocomplete
 					:options="font_options"
@@ -18,9 +18,6 @@
 					@change="(e) => (print_format.font_size = parseFloat(e.target.value) || 14)"
 				/>
 			</InspectorRow>
-		</InspectorSection>
-
-		<InspectorSection :label="__('Style')">
 			<InspectorRow v-for="c in color_settings" :key="c.fieldname" :label="c.label">
 				<ColorInput
 					:fieldname="c.fieldname"
@@ -48,6 +45,26 @@
 					</option>
 				</select>
 			</InspectorRow>
+			<template v-if="layout.page?.size === 'Custom'">
+				<StepperRow
+					:label="__('Width')"
+					:model-value="layout.page.width"
+					:min="10"
+					:step="5"
+					unit="mm"
+					decimals
+					@update:model-value="(v) => set_page('width', clamp_page_mm(v))"
+				/>
+				<StepperRow
+					:label="__('Height')"
+					:model-value="layout.page.height"
+					:min="10"
+					:step="5"
+					unit="mm"
+					decimals
+					@update:model-value="(v) => set_page('height', clamp_page_mm(v))"
+				/>
+			</template>
 			<InspectorRow :label="__('Orientation')">
 				<select
 					class="form-control form-control-sm pfb-insp-select"
@@ -58,21 +75,17 @@
 					<option value="Landscape">{{ __("Landscape") }}</option>
 				</select>
 			</InspectorRow>
-		</InspectorSection>
-
-		<InspectorSection :label="__('Spacing (mm)')">
 			<SpacingRow
-				:label="__('Margins')"
+				:label="__('Margins (mm)')"
 				:model-value="page_margins"
 				@update:model-value="set_margins"
 			/>
-		</InspectorSection>
-
-		<InspectorSection :label="__('Page background')">
-			<ImageUploadControl
-				:model-value="layout.background?.image || ''"
-				@update:model-value="set_background_image"
-			/>
+			<InspectorRow :label="__('Background')">
+				<ImageUploadControl
+					:model-value="layout.background?.image || ''"
+					@update:model-value="set_background_image"
+				/>
+			</InspectorRow>
 			<SliderRow
 				v-if="layout.background?.image"
 				:label="__('Opacity')"
@@ -87,7 +100,7 @@
 			</SliderRow>
 		</InspectorSection>
 
-		<InspectorSection :label="__('Document')">
+		<InspectorSection :label="__('Output')">
 			<InspectorRow :label="__('PDF renderer')">
 				<template #label>
 					<span class="pfb-label-with-hint">
@@ -100,29 +113,32 @@
 						></span>
 					</span>
 				</template>
-				<div>
-					<select
-						class="form-control form-control-sm pfb-insp-select"
-						:value="renderer"
-						@change="set_renderer($event.target.value)"
-					>
-						<option value="chrome" :disabled="has_typst_block">
-							{{ __("Chromium") }}
-						</option>
-						<option value="PlutoPrint" :disabled="has_typst_block">
-							{{ __("PlutoPrint (light)") }}
-						</option>
-						<option value="Typst" :disabled="typst_blockers.length > 0">
-							{{ __("Typst (fast)") }}
-						</option>
-						<option v-if="renderer === 'WeasyPrint'" value="WeasyPrint" disabled>
-							{{ __("WeasyPrint") }}
-						</option>
-					</select>
-					<div v-if="deprecation_notice" class="pfb-renderer-note">
-						{{ deprecation_notice.short }}
-					</div>
-				</div>
+				<select
+					class="form-control form-control-sm pfb-insp-select"
+					:value="renderer"
+					@change="set_renderer($event.target.value)"
+				>
+					<option value="chrome" :disabled="has_typst_block">
+						{{ __("Chromium") }}
+					</option>
+					<option value="PlutoPrint" :disabled="has_typst_block">
+						{{ __("PlutoPrint (light)") }}
+					</option>
+					<option value="Typst" :disabled="typst_blockers.length > 0">
+						{{ __("Typst (fast)") }}
+					</option>
+				</select>
+			</InspectorRow>
+			<InspectorRow v-if="renderer === 'Typst'" :label="__('PDF standard')">
+				<select
+					class="form-control form-control-sm pfb-insp-select"
+					:value="print_format.pdf_standard || ''"
+					@change="print_format.pdf_standard = $event.target.value"
+				>
+					<option value="">{{ __("None") }}</option>
+					<option value="PDF/A-2b">PDF/A-2b</option>
+					<option value="PDF/A-3b">PDF/A-3b</option>
+				</select>
 			</InspectorRow>
 			<InspectorRow :label="__('Letter head')">
 				<DeskControl
@@ -154,6 +170,24 @@
 			</span>
 		</InspectorSection>
 
+		<InspectorSection :label="__('Global variables')" :init-open="!!layout.global_variables">
+			<textarea
+				class="form-control form-control-sm pfb-css-input"
+				:placeholder="__('{% set total_qty = doc.items | sum(attribute=\'qty\') %}')"
+				spellcheck="false"
+				rows="8"
+				:value="layout.global_variables || ''"
+				@input="(e) => (layout.global_variables = e.target.value)"
+			></textarea>
+			<div class="pfb-insp-hint text-muted">
+				{{
+					__("Set them with {0}. Every HTML block in this format can use them.", [
+						"{% set %}",
+					])
+				}}
+			</div>
+		</InspectorSection>
+
 		<InspectorSection :label="__('Custom CSS')" :init-open="false">
 			<textarea
 				class="form-control form-control-sm pfb-css-input"
@@ -178,40 +212,25 @@ import ColorInput from "./inspector/ColorInput.vue";
 import DeskControl from "./DeskControl.vue";
 import ImageUploadControl from "./inspector/ImageUploadControl.vue";
 import SliderRow from "./inspector/SliderRow.vue";
+import StepperRow from "./inspector/StepperRow.vue";
 
 let store = inject("$store");
 let { print_format, letterhead, layout } = store;
-let { typst_blockers, legacy_blockers, has_typst_block } = store;
+let { typst_blockers, has_typst_block } = store;
 
 let google_fonts = ref([]);
 
-const DEPRECATION_NOTICES = {
-	WeasyPrint: {
-		short: __("Deprecated, removed in version 17"),
-		long: __(
-			"Deprecated, removed in version 17. Renders with the v16 stylesheet; new blocks and styling need Chromium or Typst."
-		),
-	},
-};
-let renderer = computed(() => {
-	const value = print_format.value?.pdf_generator;
-	return ["PlutoPrint", "Typst", "WeasyPrint"].includes(value) ? value : "chrome";
-});
-let deprecation_notice = computed(() => DEPRECATION_NOTICES[renderer.value] || null);
+let renderer = computed(() => print_format.value?.pdf_generator || "PlutoPrint");
 let hint_icon = ref(null);
-const bullet_list = (title, items) => [title, ...items.map((b) => "• " + b)].join("\n");
 let renderer_hint = computed(() => {
-	const parts = [];
-	if (deprecation_notice.value) parts.push(deprecation_notice.value.long);
-	if (has_typst_block.value)
-		parts.push(__("Chromium unavailable: this format uses a Typst block."));
-	if (typst_blockers.value.length)
-		parts.push(bullet_list(__("Typst cannot render:"), typst_blockers.value));
-	if (renderer.value === "WeasyPrint" && legacy_blockers.value.length)
-		parts.push(bullet_list(__("WeasyPrint cannot render:"), legacy_blockers.value));
-	if (!parts.length && ["Typst", "PlutoPrint"].includes(renderer.value))
-		parts.push(__("Experimental"));
-	return parts.join("\n\n");
+	if (typst_blockers.value.length) {
+		const items = typst_blockers.value.map((b) => "• " + b);
+		return [__("Typst cannot render:"), ...items].join("\n");
+	}
+	if (has_typst_block.value) {
+		return __("Chromium unavailable: this format uses a Typst block.");
+	}
+	return ["Typst", "PlutoPrint"].includes(renderer.value) ? __("Experimental") : "";
 });
 let hint_tooltip = null;
 watch(
@@ -229,11 +248,22 @@ onUnmounted(() => hint_tooltip?.destroy());
 
 const paper_sizes = [
 	{ label: __("Default"), value: "" },
-	...["A4", "A5", "A3", "Letter", "Legal", "Tabloid"].map((s) => ({ label: s, value: s })),
+	...frappe.meta.get_print_sizes().map((s) => ({ label: __(s), value: s })),
 ];
+
+function clamp_page_mm(value) {
+	return Math.min(5000, Math.max(10, value || 10));
+}
 
 function set_page(key, value) {
 	const page = { ...layout.value.page, [key]: value };
+	if (page.size === "Custom") {
+		page.width ??= 210;
+		page.height ??= 297;
+	} else {
+		delete page.width;
+		delete page.height;
+	}
 	if (!page.size) delete page.size;
 	if (page.orientation !== "Landscape") delete page.orientation;
 	if (Object.keys(page).length) layout.value.page = page;
@@ -250,7 +280,7 @@ function set_background_image(image) {
 
 function set_renderer(value) {
 	if (value !== "Typst" && has_typst_block.value) return;
-	print_format.value.pdf_generator = ["Typst", "PlutoPrint"].includes(value) ? value : "chrome";
+	print_format.value.pdf_generator = value;
 }
 let font_options = computed(() => [
 	{ label: __("Default"), value: "" },
@@ -286,8 +316,8 @@ let page_number_positions = computed(() => [
 
 // ── colors ─────────────────────────────────────────────────
 const color_settings = [
-	{ fieldname: "label_color", label: __("Label") },
-	{ fieldname: "value_color", label: __("Value") },
+	{ fieldname: "label_color", label: __("Label color") },
+	{ fieldname: "value_color", label: __("Value color") },
 ];
 const letterhead_df = {
 	fieldname: "letter_head",
@@ -312,8 +342,7 @@ function set_letterhead(name) {
 }
 
 onMounted(() => {
-	let method =
-		"frappe.printing.page.print_format_builder_beta.print_format_builder_beta.get_google_fonts";
+	let method = "frappe.printing.page.print_format_builder.print_format_builder.get_google_fonts";
 	frappe.call(method).then((r) => {
 		google_fonts.value = r.message || [];
 		if (print_format.value.font && !google_fonts.value.includes(print_format.value.font)) {
@@ -332,12 +361,6 @@ onMounted(() => {
 
 .pfb-hint-icon {
 	display: inline-flex;
-	color: var(--ink-gray-6);
-}
-
-.pfb-renderer-note {
-	margin-top: 4px;
-	font-size: var(--text-sm);
 	color: var(--ink-gray-6);
 }
 

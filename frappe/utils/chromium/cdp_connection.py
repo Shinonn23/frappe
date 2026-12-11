@@ -11,8 +11,10 @@ class CDPSocketClient:
 	Ensures robust error handling and consistent logging.
 	"""
 
-	# Stops a stuck chromium from hanging the worker, but leaves time for slow pages and PDFs.
-	COMMAND_TIMEOUT = 600
+	# Upper bound for any single CDP command. Generous — page loads and
+	# printToPDF finish in seconds — but keeps a connected-yet-unresponsive
+	# chromium (stuck renderer) from hanging the worker forever.
+	COMMAND_TIMEOUT = 120
 
 	def __init__(self, websocket_url):
 		self.websocket_url = websocket_url
@@ -110,6 +112,8 @@ class CDPSocketClient:
 		except Exception:
 			frappe.log_error(title="Error while disconnecting:", message=f"{frappe.get_traceback()}")
 			raise
+		finally:
+			self.loop.close()
 
 	async def _disconnect(self):
 		try:
