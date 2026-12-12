@@ -270,8 +270,7 @@ body.desktop-page .module-folder-mini img {
   height: auto;
   aspect-ratio: 1;
 }
-body.desktop-page .has-module-icons.is-open .module-folder-face,
-body.desktop-page .has-module-icons.is-flying .module-folder-face {
+body.desktop-page .has-module-icons:is(.is-open, .is-flying) .framework-app-toggle > span {
   visibility: hidden;
 }
 body.desktop-page .module-folder-card {
