@@ -239,6 +239,52 @@ body.desktop-page a.icon-subtitle:hover {
   color: var(--ink-gray-7);
   text-decoration: none;
 }
+body.desktop-page .framework-app-toggle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: inherit;
+}
+body.desktop-page .framework-app-toggle:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 3px;
+}
+body.desktop-page .framework-app-folder .framework-app-face {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  align-content: start;
+  gap: 2px;
+  padding: 7px;
+  background-color: var(--surface-gray-2);
+}
+body.desktop-page .framework-app-mini {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1;
+  border-radius: var(--radius-sm);
+  background-color: var(--surface-gray-4);
+}
+body.desktop-page .framework-app-mini svg {
+  width: 75%;
+  height: 75%;
+}
+body.desktop-page .framework-app-folder .dropdown-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  text-align: start;
+  gap: var(--margin-sm);
+  min-height: 44px;
+}
+body.desktop-page .framework-app-folder .dropdown-item .icon {
+  margin: 0;
+}
 body.desktop-page .timeless-style {
   width: 100vw;
   max-width: 600px;

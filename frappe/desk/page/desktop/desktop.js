@@ -215,6 +215,8 @@ class DesktopPage {
 		).appendTo($container);
 
 		apps.forEach((app) => {
+			if (app.app_name === "frappe" && this.add_framework_folder($grid, app)) return;
+
 			const icon_data = {
 				label: app.app_title,
 				logo_url: app.app_logo_url,
@@ -227,6 +229,24 @@ class DesktopPage {
 		});
 
 		$('[data-toggle="tooltip"]').tooltip({ placement: "bottom" });
+	}
+	add_framework_folder($grid, app) {
+		const sidebar = frappe.app.sidebar;
+		if (!sidebar) return false;
+
+		// Use the same permitted and visible destinations as the dock.
+		const shortcuts = sidebar
+			.collect_dock_entries(app)
+			.filter(
+				(entry) =>
+					entry.link_type === "Sidebar" && ["Build", "Printing"].includes(entry.link_to)
+			)
+			.map((entry) => ({ ...entry, route: sidebar.dock_entry_route(entry) }))
+			.filter((entry) => entry.route && sidebar.is_desk_route(entry.route));
+		if (!shortcuts.length) return false;
+
+		$grid.append(frappe.render_template("framework_app_icon", { app, shortcuts }));
+		return true;
 	}
 	add_icon($grid, icon_data, route) {
 		const $icon = $(frappe.render_template("desktop_icon", { icon: icon_data }));

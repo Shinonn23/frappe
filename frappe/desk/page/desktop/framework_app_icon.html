@@ -1,0 +1,22 @@
+<div class="desktop-icon dropdown framework-app-folder">
+    <button type="button" class="framework-app-toggle" data-toggle="dropdown" aria-expanded="false"
+        aria-label="{{ frappe.utils.escape_html(__(app.app_title)) }}">
+        <span class="icon-container framework-app-face" aria-hidden="true">
+            {% for (const shortcut of shortcuts) { %}
+                <span class="framework-app-mini">{%= frappe.utils.icon(shortcut.icon, "sm") %}</span>
+            {% } %}
+        </span>
+        <span class="icon-caption">
+            <span class="icon-title">{{ frappe.utils.escape_html(__(app.app_title)) }}</span>
+            <span class="icon-subtitle">{{ frappe.utils.escape_html(shortcuts.map((entry) => entry.label).join(" · ")) }}</span>
+        </span>
+    </button>
+    <div class="dropdown-menu" aria-label="{{ frappe.utils.escape_html(__(app.app_title)) }}">
+        {% for (const shortcut of shortcuts) { %}
+            <a class="dropdown-item" href="{{ frappe.utils.escape_html(shortcut.route) }}">
+                {%= frappe.utils.icon(shortcut.icon, "sm") %}
+                <span>{{ frappe.utils.escape_html(shortcut.label) }}</span>
+            </a>
+        {% } %}
+    </div>
+</div>
