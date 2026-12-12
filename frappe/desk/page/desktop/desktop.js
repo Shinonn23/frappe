@@ -54,15 +54,19 @@ class ModuleFolder {
 		this.tile = tile;
 		this.face = tile.querySelector(".module-folder-face");
 		this.card = tile.querySelector(".module-folder-card");
-		this.toggle = tile.querySelector(".framework-app-toggle");
+		this.toggle = tile.querySelector(".icon-title");
+		this.caption = this.toggle.closest(".icon-caption");
 		this.is_open = false;
 
 		this.toggle.setAttribute("aria-haspopup", "dialog");
 		this.toggle.setAttribute("aria-expanded", "false");
-		this.toggle.addEventListener("click", (e) => {
-			const quick = e.detail === 0;
-			this.is_open ? this.close(true, quick) : this.open(quick);
-		});
+		const toggles = [...tile.querySelectorAll(".icon-link, .icon-title")];
+		for (const button of toggles) {
+			button.addEventListener("click", (e) => {
+				const quick = e.detail === 0;
+				this.is_open ? this.close(true, quick) : this.open(quick);
+			});
+		}
 		tile.addEventListener("focusout", (e) => {
 			if (!tile.contains(e.relatedTarget)) this.close(false);
 		});
@@ -82,7 +86,7 @@ class ModuleFolder {
 			this.close(true, true);
 		};
 		this.on_pointerdown = (e) => {
-			if (this.card.contains(e.target) || this.toggle.contains(e.target)) return;
+			if (this.card.contains(e.target) || toggles.some((button) => button.contains(e.target))) return;
 			this.close(false);
 		};
 	}
@@ -96,6 +100,7 @@ class ModuleFolder {
 		document.addEventListener("keydown", this.on_keydown, true);
 		document.addEventListener("pointerdown", this.on_pointerdown);
 		this.card.querySelector(".module-folder-app")?.focus({ preventScroll: true });
+		this.caption.classList.add("invisible");
 		this.fly(false, quick);
 	}
 
@@ -115,6 +120,7 @@ class ModuleFolder {
 	close(refocus = true, quick = false) {
 		if (!this.is_open) return;
 		this.is_open = false;
+		this.caption.classList.remove("invisible");
 		if (refocus) this.toggle.focus({ preventScroll: true });
 		this.set_state();
 		this.remove_listeners();
@@ -123,6 +129,7 @@ class ModuleFolder {
 
 	reset() {
 		this.is_open = false;
+		this.caption.classList.remove("invisible");
 		this.remove_listeners();
 		this.card.getAnimations({ subtree: true }).forEach((a) => a.cancel());
 		this.tile.classList.remove("is-open", "is-flying");

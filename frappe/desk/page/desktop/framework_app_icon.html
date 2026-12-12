@@ -1,18 +1,17 @@
 <div class="desktop-icon has-module-icons">
-    <button type="button" class="framework-app-toggle"
-        aria-label="{{ frappe.utils.escape_html(__(app.app_title)) }}">
-        <span class="icon-container module-folder-face" aria-hidden="true">
+    <button type="button" class="icon-link" tabindex="-1" aria-hidden="true">
+        <div class="icon-container module-folder-face">
             {% for (let i = 0; i < shortcuts.length; i++) { %}
                 <span class="module-folder-mini" data-folder-item="{{ i }}">
                     <img src="{{ frappe.utils.escape_html(shortcuts[i].logo) }}" alt="" />
                 </span>
             {% } %}
-        </span>
-        <span class="icon-caption">
-            <span class="icon-title">{{ frappe.utils.escape_html(__(app.app_title)) }}</span>
-            <span class="icon-subtitle">{{ frappe.utils.escape_html(__("Flow")) }}</span>
-        </span>
+        </div>
     </button>
+    <div class="icon-caption">
+        <button type="button" class="icon-title">{{ frappe.utils.escape_html(__(app.app_title)) }}</button>
+        <span class="icon-subtitle">{{ frappe.utils.escape_html(__("Flow")) }}</span>
+    </div>
 
     <div class="module-folder-card" role="dialog"
         aria-label="{{ frappe.utils.escape_html(__(app.app_title)) }}" aria-hidden="true" inert>
