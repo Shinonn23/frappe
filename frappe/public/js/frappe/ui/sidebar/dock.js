@@ -125,7 +125,7 @@ frappe.ui.Dock = class Dock {
 		}
 
 		if (frappe.boot.desk_settings.notifications) {
-			const unread = frappe.boot.notification_unread_count || 0;
+			const unread = frappe.ui.notification_provider?.() ? 0 : frappe.boot.notification_unread_count || 0;
 			const $bell = this.make_utility({
 				label: __("Notifications"),
 				icon: "bell",
@@ -136,6 +136,7 @@ frappe.ui.Dock = class Dock {
 			});
 			$bell.on("click", () => frappe.ui.sidebar_panels.toggle("notifications"));
 			$utilities.append($bell);
+			frappe.ui.notification_provider?.()?.badge($bell);
 		}
 
 		// the panel that frappe/flow/launcher.py adds to the page for those who may use Flow

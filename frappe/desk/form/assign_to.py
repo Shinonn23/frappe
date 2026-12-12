@@ -145,6 +145,7 @@ def _add(args=None, *, ignore_permissions=False, validate_assignees=False):
 				d.reference_type,
 				d.reference_name,
 				action="ASSIGN",
+				todo=d.name,
 				description=args.get("description"),
 			)
 
@@ -283,7 +284,7 @@ def clear(doctype, name, ignore_permissions=False):
 	return True
 
 
-def notify_assignment(assigned_by, allocated_to, doc_type, doc_name, action="CLOSE", description=None):
+def notify_assignment(assigned_by, allocated_to, doc_type, doc_name, action="CLOSE", description=None, todo=None):
 	"""
 	Notify assignee that there is a change in assignment
 	"""
@@ -322,6 +323,8 @@ def notify_assignment(assigned_by, allocated_to, doc_type, doc_name, action="CLO
 		"email_content": description_html,
 	}
 
+	if action == "ASSIGN" and todo:
+		notification_doc["task_todo"] = todo
 	enqueue_create_notification(allocated_to, notification_doc)
 
 

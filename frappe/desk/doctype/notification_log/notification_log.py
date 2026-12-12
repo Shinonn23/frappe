@@ -33,6 +33,7 @@ class NotificationLog(Document):
 		source_doctype: DF.Link | None
 		source_name: DF.DynamicLink | None
 		subject: DF.Text | None
+		task_todo: DF.Data | None
 		title: DF.SmallText | None
 		type: DF.Link | None
 	# end: auto-generated types

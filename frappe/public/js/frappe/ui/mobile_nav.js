@@ -117,6 +117,7 @@ frappe.ui.MobileNav = class MobileNav {
 		item.setAttribute("to", tab.to);
 		item.innerHTML = frappe.utils.icon(tab.icon, "md");
 		this.nav.appendChild(item);
+		if (tab.name === "notifications") frappe.ui.notification_provider?.()?.badge($(item));
 		return { ...tab, el: item };
 	}
 

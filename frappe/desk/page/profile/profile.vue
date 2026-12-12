@@ -27,6 +27,7 @@ const me = frappe.session.user;
 const SCREENS = {
 	personal: __("Personal Info"),
 	email: __("Email"),
+	notifications: __("Notification Settings"),
 	preferences: __("Preferences"),
 	lists: __("Lists"),
 	forms: __("Forms"),
@@ -70,6 +71,33 @@ async function load() {
 }
 
 const switches = (section) => settings.value?.switches(section) || [];
+const browser_notifications = ref(null);
+const saving_browser_notifications = ref(false);
+const sending_test_notification = ref(false);
+
+async function send_test_notification() {
+	sending_test_notification.value = true;
+	try {
+		await settings.value.send_test_notification();
+	} finally {
+		sending_test_notification.value = false;
+	}
+}
+
+async function toggle_browser_notifications(on) {
+	saving_browser_notifications.value = true;
+	try {
+		browser_notifications.value = await settings.value.set_browser_notifications(on);
+	} finally {
+		saving_browser_notifications.value = false;
+	}
+}
+
+watch([screen, settings], ([name, user_settings]) => {
+	if (name === "notifications") {
+		browser_notifications.value = user_settings?.browser_notifications();
+	}
+});
 
 function toggle(fieldname, on) {
 	const before = user_data[fieldname];
@@ -145,6 +173,7 @@ const can_configure_defaults = frappe.model.can_read("Session Default Settings")
 const SETTINGS_ROWS = [
 	{ screen: "personal", icon: "lucide-user" },
 	{ screen: "email", icon: "lucide-mail" },
+	{ screen: "notifications", icon: "lucide-bell" },
 	{ screen: "preferences", icon: "lucide-sliders-horizontal" },
 	{ screen: "lists", icon: "lucide-list" },
 	{ screen: "forms", icon: "lucide-file-text" },
@@ -209,6 +238,14 @@ watch(screen, (name) => emit("title", SCREENS[name] || __("Profile")), { immedia
 					@click="go()"
 				/>
 				<h1 class="truncate text-xl-semibold text-ink-gray-9">{{ SCREENS[screen] }}</h1>
+				<Button
+					v-if="screen === 'notifications' && browser_notifications?.can_test"
+					class="ml-auto shrink-0"
+					:label="__('Send test')"
+					:loading="sending_test_notification"
+					:disabled="saving_browser_notifications"
+					@click="send_test_notification"
+				/>
 			</div>
 
 			<template v-if="screen === 'session-defaults'">
@@ -291,7 +328,7 @@ watch(screen, (name) => emit("title", SCREENS[name] || __("Profile")), { immedia
 				</Group>
 			</template>
 
-			<!-- email, preferences, lists, forms and reports: switches, then their extra rows -->
+			<!-- Settings switches, then their extra rows -->
 			<template v-else>
 				<Group>
 					<div
@@ -309,6 +346,21 @@ watch(screen, (name) => emit("title", SCREENS[name] || __("Profile")), { immedia
 							:description="field.description"
 							:model-value="!!user_data[field.fieldname]"
 							@update:model-value="(on) => toggle(field.fieldname, on)"
+						/>
+					</div>
+				</Group>
+
+				<Group
+					v-if="screen === 'notifications' && browser_notifications"
+					:label="__('Browser notifications')"
+				>
+					<div class="px-4 py-3">
+						<Switch
+							:label="browser_notifications.label"
+							:description="browser_notifications.description"
+							:model-value="!!browser_notifications.default"
+							:disabled="browser_notifications.disabled || saving_browser_notifications"
+							@update:model-value="toggle_browser_notifications"
 						/>
 					</div>
 				</Group>

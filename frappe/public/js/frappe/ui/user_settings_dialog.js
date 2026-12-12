@@ -36,6 +36,7 @@ frappe.ui.show_user_settings = async function (default_tab) {
 				items: [
 					_profile_tab(user_data),
 					_email_tab(user_data),
+					_notification_settings_tab(user_data),
 					_appearance_tab(user_data),
 					_preferences_tab(user_data),
 					_lists_tab(user_data),
@@ -58,6 +59,9 @@ frappe.ui.user_settings = {
 	load: _load_user_data,
 	save: _save_user,
 	switches: (section) => _switches()[section],
+	browser_notifications: _browser_notifications,
+	set_browser_notifications: _set_browser_notifications,
+	send_test_notification: () => frappe.ui.desk_push.send_test_notification(),
 	save_profile: _save_profile,
 	upload_image: (on_success) => _upload_user_image(frappe.session.user, on_success),
 	language_name: _language_name,
@@ -178,14 +182,21 @@ function _switches() {
 				description: __("Get notified when a recipient opens an email you send."),
 			},
 		],
-		preferences: [
+		notifications: [
 			{
 				fieldname: "notifications",
-				label: __("Allow notifications"),
+				label: __("Show notifications menu"),
+				description: __("Show the notifications icon in Desk navigation."),
+			},
+			{
+				fieldname: "mute_sounds",
+				label: __("Mute sounds"),
 				description: __(
-					"Show desktop and in-app notifications for activity on your account."
+					"Disable all notification and alert sounds across the application."
 				),
 			},
+		],
+		preferences: [
 			{
 				fieldname: "search_bar",
 				label: __("Show search bar"),
@@ -195,13 +206,6 @@ function _switches() {
 				fieldname: "show_my_space",
 				label: __("Show My Space"),
 				description: __("Add a link to your own private workspaces in the user menu."),
-			},
-			{
-				fieldname: "mute_sounds",
-				label: __("Mute sounds"),
-				description: __(
-					"Disable all notification and alert sounds across the application."
-				),
 			},
 		],
 		lists: [
@@ -653,13 +657,95 @@ function _preview_window({ body_class = "", before_sidebar = "", overlay = "" } 
 
 // ─── Preferences ──────────────────────────────────────────────────────────────
 
+function _browser_notifications() {
+	const push = frappe.ui.desk_push;
+	if (!push) return null;
+	const { enabled, unavailable, can_test } = push.state();
+	return {
+		fieldname: "browser_notifications",
+		fieldtype: "Switch",
+		label: __("Browser notification banners"),
+		description:
+			unavailable ||
+			__("Receive notification banners from this site in this browser profile."),
+		default: enabled,
+		disabled: !!unavailable && !enabled,
+		can_test,
+	};
+}
+
+async function _set_browser_notifications(enabled) {
+	try {
+		await frappe.ui.desk_push.set_enabled(enabled);
+		frappe.show_alert({
+			message: enabled ? __("Push notifications enabled") : __("Push notifications disabled"),
+			indicator: "green",
+		});
+	} catch (error) {
+		frappe.show_alert(
+			{
+				message: error instanceof Error ? error.message : __("Failed to save"),
+				indicator: "red",
+			},
+			7
+		);
+	}
+	return _browser_notifications();
+}
+
+function _notification_settings_tab(user_data) {
+	const field = _browser_notifications();
+	return {
+		id: "notifications",
+		label: __("Notification Settings"),
+		icon: "bell",
+		title: __("Notification Settings"),
+		fields: [
+			..._switch_fields("notifications", user_data),
+			...(field
+				? [{ fieldtype: "Section Break", label: __("Browser notifications") }, field]
+				: []),
+		],
+		render(panel) {
+			_bind_section_autosave(panel, "notifications");
+			const field = _browser_notifications();
+			if (!field) return;
+			const control = panel.get_field(field.fieldname);
+			const set_header = (can_test) =>
+				panel.set_header({
+					title: __("Notification Settings"),
+					actions: can_test
+						? [
+								{
+									label: __("Send test"),
+									click: () => frappe.ui.user_settings.send_test_notification(),
+								},
+						  ]
+						: [],
+				});
+			const sync = (state) => {
+				control.set_input(state.default);
+				control.set_description(state.description);
+				control.$input.prop("disabled", state.disabled);
+				set_header(state.can_test);
+			};
+			sync(field);
+			control.$input.on("change", async () => {
+				control.$input.prop("disabled", true);
+				set_header(false);
+				sync(await _set_browser_notifications(!!control.get_input_value()));
+			});
+		},
+	};
+}
+
 function _preferences_tab(user_data) {
 	return {
 		id: "preferences",
 		label: __("Preferences"),
 		icon: "settings",
 		title: __("Preferences"),
-		description: __("Language, timezone and notification preferences."),
+		description: __("Manage your language, time zone and navigation preferences."),
 		fields: _switch_fields("preferences", user_data),
 		render(panel) {
 			_bind_section_autosave(panel, "preferences");

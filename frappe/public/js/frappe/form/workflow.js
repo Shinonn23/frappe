@@ -127,7 +127,10 @@ frappe.ui.form.States = class FormStates {
 		this.workflow_action_in_progress = true;
 		let frozen = false;
 		try {
-			if (confirm && frappe.workflow.workflows[frm.doctype]?.enable_action_confirmation) {
+			// A form may collect extra input (e.g. a reason) before the same native action.
+			const extra = await frm.prepare_workflow_action?.(transition);
+			if (extra === false || frm.doc.name !== docname) return;
+			if (!extra?.confirmed && confirm && frappe.workflow.workflows[frm.doctype]?.enable_action_confirmation) {
 				const confirmed = await new Promise((resolve) => {
 					frappe.confirm(
 						__("Are you sure you want to {0}?", [transition.action]),
@@ -148,6 +151,7 @@ frappe.ui.form.States = class FormStates {
 			frappe.dom.freeze(message ? frappe.utils.escape_html(message) : undefined);
 			frozen = true;
 			const doc = await frappe.xcall("frappe.model.workflow.apply_workflow", {
+				...extra?.args,
 				doc: frm.doc,
 				action: transition.action,
 			});

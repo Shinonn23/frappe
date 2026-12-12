@@ -233,7 +233,7 @@ frappe.views.Calendar = class Calendar {
 			},
 		});
 
-		this.$toolbar = $('<div class="flex items-center gap-2 pt-4"></div>').append(
+		this.$toolbar = $('<div class="flex flex-wrap items-center gap-2 pt-4"></div>').append(
 			frappe.ui.button({
 				icon: "chevron-left",
 				variant: "ghost",
@@ -255,6 +255,17 @@ frappe.views.Calendar = class Calendar {
 			this.view_button_group.$el
 		);
 		this.$wrapper.append(this.$toolbar);
+
+		this.filter_controls = (this.toolbar_filters || []).map((df) => {
+			const control = frappe.ui.form.make_control({
+				parent: this.$toolbar,
+				df: { ...df, change: () => this.fullCalendar?.refetchEvents() },
+				only_input: true,
+				render_input: true,
+			});
+			control.$input.attr("aria-label", df.label);
+			return control;
+		});
 	}
 
 	// inline air-datepicker (the desk-standard picker) inside the title
@@ -386,6 +397,7 @@ frappe.views.Calendar = class Calendar {
 			},
 			displayEventEnd: true,
 			eventClick: function (info) {
+				if (me.open_event) return me.open_event(info.event);
 				// edit event description or delete
 				var doctype = info.doctype || me.doctype;
 				if (frappe.model.can_read(doctype)) {
@@ -465,7 +477,12 @@ frappe.views.Calendar = class Calendar {
 			start: this.get_system_datetime(start),
 			end: this.get_system_datetime(end),
 			fields,
-			filters: this.list_view.filter_area.get(),
+			filters: [
+				...this.list_view.filter_area.get(),
+				...this.filter_controls
+					.filter((control) => control.get_value())
+					.map((control) => [this.doctype, control.df.fieldname, "=", control.get_value()]),
+			],
 			field_map: this.field_map,
 			order_by: this.list_view.sort_selector?.get_sql_string(),
 		};
@@ -480,7 +497,7 @@ frappe.views.Calendar = class Calendar {
 		return (events || []).map((d, index) => {
 			d.id = d.name;
 			d._calendar_order = index;
-			d.editable = frappe.model.can_write(d.doctype || me.doctype);
+			d.editable = d.editable !== false && frappe.model.can_write(d.doctype || me.doctype);
 
 			// do not allow submitted/cancelled events to be moved / extended
 			if (d.docstatus && d.docstatus > 0) {

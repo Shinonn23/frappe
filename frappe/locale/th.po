@@ -2644,6 +2644,33 @@ msgstr "อนุญาตให้ตอบได้หลายคำตอบ
 msgid "Allow notifications"
 msgstr "อนุญาตการแจ้งเตือน"
 
+msgid "Show notifications menu"
+msgstr "แสดงเมนูการแจ้งเตือน"
+
+msgid "Show the notifications icon in Desk navigation."
+msgstr "แสดงไอคอนการแจ้งเตือนในแถบนำทางของ Desk"
+
+msgid "Browser notifications"
+msgstr "การแจ้งเตือนของเบราว์เซอร์"
+
+msgid "Browser notification banners"
+msgstr "แบนเนอร์แจ้งเตือนของเบราว์เซอร์"
+
+msgid "Send test"
+msgstr "ส่งทดสอบ"
+
+msgid "Receive notification banners from this site in this browser profile."
+msgstr "รับแบนเนอร์แจ้งเตือนจากไซต์นี้ในโปรไฟล์เบราว์เซอร์นี้"
+
+msgid "Push notifications enabled"
+msgstr "เปิดการแจ้งเตือนแบบพุชแล้ว"
+
+msgid "Push notifications disabled"
+msgstr "ปิดการแจ้งเตือนแบบพุชแล้ว"
+
+msgid "Manage your language, time zone and navigation preferences."
+msgstr "จัดการภาษา เขตเวลา และการตั้งค่าการนำทาง"
+
 #. Label of the allow_on_submit (Check) field in DocType 'DocField'
 #. Label of the allow_on_submit (Check) field in DocType 'Custom Field'
 #. Label of the allow_on_submit (Check) field in DocType 'Customize Form Field'

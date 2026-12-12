@@ -96,5 +96,5 @@ def matches(rule, data):
 
 def close_rule_tasks(rule_name: str):
 	"""Invoke registered hooks to close open Handoff tasks for a disabled or deleted rule."""
-	for hook in frappe.get_hooks("my_work_handoff_close_rule_tasks"):
+	for hook in frappe.get_hooks("handoff_close_rule_tasks"):
 		frappe.get_attr(hook)(rule_name)

@@ -51,7 +51,14 @@ def get_context(context):
 	if frappe.session.user == "Guest":
 		frappe.response["status_code"] = 403
 		frappe.msgprint(_("Log in to access this page."))
-		frappe.redirect(f"/login?{urlencode({'redirect-to': frappe.request.path})}")
+		destination = frappe.request.path
+		# Retain the task a user was asked to review, never arbitrary query parameters.
+		if destination.rstrip("/") == "/desk/notifications":
+			args = frappe.request.args
+			query = urlencode({key: args[key] for key in ("todo", "decide") if args.get(key)})
+			if query:
+				destination += "?" + query
+		frappe.redirect(f"/login?{urlencode({'redirect-to': destination})}")
 
 	elif frappe.session.data.user_type == "Website User":
 		frappe.throw(_("You are not permitted to access this page."), frappe.PermissionError)

@@ -149,6 +149,7 @@ class ToDo(Document):
 
 # NOTE: todo is viewable if a user is an owner, or set as assigned_to value, or has any role that is allowed to access ToDo doctype.
 def on_doctype_update():
+	frappe.db.add_index("ToDo", ["allocated_to", "status", "creation"])
 	frappe.db.add_index("ToDo", ["reference_type", "reference_name"])
 	if frappe.db.has_column("ToDo", "task_doctype") and frappe.db.has_column("ToDo", "task_docname"):
 		frappe.db.add_index("ToDo", ["task_doctype", "task_docname"])

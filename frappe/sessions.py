@@ -203,6 +203,8 @@ def get():
 	bootinfo.ui_islands = get_ui_islands()
 	bootinfo.read_only = bool(frappe.flags.read_only)
 
+	bootinfo["navbar_settings"] = frappe.client_cache.get_doc("Navbar Settings")
+
 	for hook in frappe.get_hooks("extend_bootinfo"):
 		frappe.get_attr(hook)(bootinfo=bootinfo)
 
@@ -218,7 +220,6 @@ def get():
 
 	bootinfo["desk_theme"] = frappe.get_cached_value("User", frappe.session.user, "desk_theme") or "Light"
 	bootinfo["user"]["impersonated_by"] = frappe.session.data.get("impersonated_by")
-	bootinfo["navbar_settings"] = frappe.client_cache.get_doc("Navbar Settings")
 	bootinfo.has_app_updates = has_app_update_notifications()
 	bootinfo.show_external_link_warning = frappe.get_system_settings("show_external_link_warning")
 	bootinfo.show_gravatar_deletion_prompt = should_show_gravatar_deletion_prompt()
@@ -233,10 +234,26 @@ def get_boot_assets_json():
 
 
 def get_csrf_token():
-	if not frappe.local.session.data.csrf_token:
-		generate_csrf_token()
+	session = frappe.local.session
+	if session.data.csrf_token:
+		return session.data.csrf_token
 
-	return frappe.local.session.data.csrf_token
+	if session.user == "Guest" or frappe.in_test or frappe.flags.read_only:
+		generate_csrf_token()
+		return session.data.csrf_token
+
+	# Concurrent first page loads may have resumed the same session before either
+	# wrote its token. Re-read the shared session after waiting for the first writer.
+	sid_hash = frappe.local.session_obj.sid_hash
+	with frappe.cache.lock(frappe.cache.make_key(f"csrf:{sid_hash}"), timeout=15, blocking_timeout=10):
+		frappe.local.cache.get(frappe.cache.make_key("session"), {}).pop(sid_hash, None)
+		current = frappe.cache.hget("session", sid_hash)
+		if current and current.get("csrf_token"):
+			session.data.csrf_token = current["csrf_token"]
+		else:
+			generate_csrf_token()
+
+	return session.data.csrf_token
 
 
 def generate_csrf_token():

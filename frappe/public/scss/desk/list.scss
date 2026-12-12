@@ -782,8 +782,12 @@ input.list-header-checkbox {
 
 			.result {
 				overflow-y: hidden;
-				display: table;
 				width: 100%;
+
+				// Phone cards must shrink to the viewport, even for long document titles.
+				@media (min-width: map-get($grid-breakpoints, "sm") + 1) {
+					display: table;
+				}
 			}
 		}
 	}

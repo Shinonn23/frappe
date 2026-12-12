@@ -23,6 +23,8 @@ frappe.ui.Notifications = class Notifications {
 			this.make_panel_host();
 		}
 
+		this.inbox = frappe.ui.notification_provider?.()?.mount(this);
+		if (this.inbox) return;
 		this.setup_header_actions();
 		this.setup_tabs();
 	}
@@ -79,6 +81,7 @@ frappe.ui.Notifications = class Notifications {
 
 	/** Fanned out to the views so neither of them has to know how it was opened. */
 	on_open() {
+		if (this.inbox) return this.inbox.open();
 		Object.keys(this.tabs).forEach((tab_name) => this.tabs[tab_name].on_open());
 	}
 
@@ -103,7 +106,7 @@ frappe.ui.Notifications = class Notifications {
 		return this.body;
 	}
 
-	setup_header_actions() {
+	setup_header_actions(mark_read = (e) => this.mark_all_as_read(e)) {
 		let add_action = ({ css_class, icon, title, on_click }) => {
 			let $action = $(
 				`<span class="${css_class}">${frappe.utils.icon(
@@ -140,7 +143,7 @@ frappe.ui.Notifications = class Notifications {
 			css_class: "mark-all-read",
 			icon: "check-check",
 			title: __("Mark all as read"),
-			on_click: (e) => this.mark_all_as_read(e),
+			on_click: mark_read,
 		});
 	}
 
@@ -262,6 +265,10 @@ class BaseNotificationsView {
 		this.container.hide();
 	}
 
+	show_loading() {
+		this.container.html(get_loading_state_html());
+	}
+
 	/** Called every time the panel opens, whichever host it lives in. */
 	on_open() {}
 }
@@ -344,16 +351,14 @@ class NotificationsView extends BaseNotificationsView {
 
 		// Unread is indicated but not individually dismissible -- the only way to
 		// clear it is "Mark all as read" in the header.
-		let item_html = $(`<a class="recent-item notification-item ${read_class}"
-				href="${doc_link}"
-				data-name="${notification_log.name}"
-			>
+		let item_html = $(`<a class="recent-item notification-item ${read_class}">
 				<div class="notification-body">
 					${user_avatar}
 					${message_html}
 				</div>
 			</a>`);
 
+		item_html.attr({ href: doc_link, "data-name": notification_log.name });
 		item_html.on("click", () => {
 			this.notifications_icon.trigger("click");
 		});
@@ -361,32 +366,34 @@ class NotificationsView extends BaseNotificationsView {
 		return item_html;
 	}
 
-	render_notifications_dropdown() {
+	render_notifications_dropdown({ empty_state, footer } = {}) {
 		if (this.settings && !this.settings.enabled) {
 			this.container.html(`<li class="recent-item notification-item">
 				<span class="text-muted">
 					${__("Notifications Disabled")}
 				</span></li>`);
-		} else {
-			if (this.dropdown_items.length) {
-				this.container.empty();
-				this.dropdown_items.forEach((notification_log) => {
-					this.container.append(this.get_dropdown_item_html(notification_log));
-				});
-				this.container.append(`<a class="list-footer"
-					href="/desk/List/Notification Log">
-						<div class="full-log-btn">${__("See all Activity")}</div>
-					</a>`);
-			} else {
-				this.container.html(
-					get_null_state_html(
-						"bell",
-						__("No New Notifications"),
-						__("You have no new notifications")
-					)
-				);
-			}
+			return;
 		}
+
+		this.container.empty();
+		if (this.dropdown_items.length) {
+			this.dropdown_items.forEach((row) => {
+				this.container.append(this.get_dropdown_item_html(row));
+			});
+		} else {
+			const { icon, title, description } = empty_state || {
+				icon: "bell",
+				title: __("No New Notifications"),
+				description: __("You have no new notifications"),
+			};
+			this.container.html(get_null_state_html(icon, title, description));
+			return;
+		}
+
+		const link = $(`<a class="list-footer"><div class="full-log-btn"></div></a>`);
+		link.attr("href", footer?.href || "/desk/List/Notification Log");
+		link.find(".full-log-btn").text(footer?.label || __("See all Activity"));
+		this.container.append(link);
 	}
 
 	get_notifications_list(limit) {
@@ -461,7 +468,7 @@ class NotificationsView extends BaseNotificationsView {
 
 	on_open() {
 		if (!this.notifications_fetched) {
-			this.container.html(get_loading_state_html());
+			this.show_loading();
 			this.get_notifications_list(this.max_length).then((r) => {
 				if (r.message && r.message.notification_logs) {
 					this.dropdown_items = r.message.notification_logs;
@@ -493,7 +500,7 @@ class EventsView extends BaseNotificationsView {
 	on_open() {
 		if (this.events_fetched) return;
 
-		this.container.html(get_loading_state_html());
+		this.show_loading();
 
 		let today = frappe.datetime.get_today();
 		frappe
@@ -598,3 +605,10 @@ class EventsView extends BaseNotificationsView {
 		this.container.empty().append($section);
 	}
 }
+
+// Desk extensions can use the same native lists in the sidebar, popover and phone page.
+frappe.ui.NotificationsView = NotificationsView;
+frappe.ui.render_notification_events = ($container, events) => {
+	const view = new EventsView($container);
+	view.render_events_html(events);
+};

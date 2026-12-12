@@ -14,6 +14,7 @@
   "document_name",
   "source_doctype",
   "source_name",
+  "task_todo",
   "app",
   "column_break_ref",
   "link",
@@ -94,6 +95,14 @@
    "in_standard_filter": 1,
    "label": "App",
    "search_index": 1
+  },
+  {
+   "fieldname": "task_todo",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Originating ToDo",
+   "no_copy": 1,
+   "read_only": 1
   },
   {
    "fieldname": "column_break_ref",
@@ -187,7 +196,7 @@
  "hide_toolbar": 1,
  "in_create": 1,
  "links": [],
- "modified": "2026-06-12 00:00:00.000000",
+ "modified": "2026-12-12 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Desk",
  "name": "Notification Log",
