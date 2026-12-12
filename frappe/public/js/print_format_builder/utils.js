@@ -1,10 +1,5 @@
 import { layout_nodes } from "./layout";
-import {
-	is_printable_docfield,
-	LEGACY_SECTION_STYLE_KEYS,
-	LEGACY_TABLE_STYLE_KEYS,
-	LEGACY_UNSUPPORTED_FIELDTYPES,
-} from "./fieldtypes";
+import { is_printable_docfield } from "./fieldtypes";
 
 export function set_prop(target, key, value, fallback) {
 	if (!target) return;
@@ -134,15 +129,6 @@ export function typst_blockers_client(print_format, layout, letterhead) {
 		}
 		if (node.fieldtype === "HTML") add(__("HTML block"));
 		if (node.fieldtype === "Field Template") add(__("Field Template block"));
-		if (node.fieldtype === "Barcode") {
-			if (node.custom) {
-				if (node.barcode_format !== "QR") add(__("Barcode that is not a QR code"));
-			} else {
-				const meta_df = frappe.meta.get_docfield(print_format?.doc_type, node.fieldname);
-				if (!meta_df || !is_qr_barcode_options(meta_df.options))
-					add(__("Barcode that is not a QR code"));
-			}
-		}
 		if (node.fieldtype === "Image" && /^https?:\/\//.test(node.image_url || ""))
 			add(__("Image loaded from a web address"));
 		for (const key of ["label_color", "value_color"]) {
@@ -150,45 +136,6 @@ export function typst_blockers_client(print_format, layout, letterhead) {
 		}
 	}
 	if (colors.size) add(__("Colours that are not hex codes: {0}", [[...colors].join(", ")]));
-	if (styled_fields.length) add(__("Custom CSS on fields: {0}", [list_names(styled_fields)]));
-	return blockers;
-}
-
-export function legacy_blockers_client(print_format, layout, letterhead) {
-	const blockers = [];
-	const add = (reason) => !blockers.includes(reason) && blockers.push(reason);
-	if (print_format?.custom_format) return [__("Custom HTML format")];
-	if (!print_format?.print_format_builder_beta)
-		return [__("Not made in the Print Format Editor")];
-	if ((letterhead?.custom_css || "").trim()) add(__("Letterhead with custom CSS"));
-	const styled_fields = [];
-	for (const node of layout_nodes(layout)) {
-		if (!node.fieldtype) {
-			if (LEGACY_SECTION_STYLE_KEYS.some((key) => node[key]))
-				add(__("Section background, padding, radius or custom CSS"));
-			if ((node.condition || "").trim()) add(__("Visibility conditions"));
-			continue;
-		}
-		if (LEGACY_UNSUPPORTED_FIELDTYPES.includes(node.fieldtype)) {
-			if (node.fieldtype !== "Image" || node.custom || node.image_url)
-				add(__("{0} block", [__(node.fieldtype)]));
-		}
-		if ((node.custom_style || "").trim()) styled_fields.push(node.label || node.fieldname);
-		if ((node.condition || "").trim()) add(__("Visibility conditions"));
-		if (node.fieldtype === "Table") {
-			if (
-				node.table_bordered === false ||
-				(node.table_style && node.table_style !== "lined") ||
-				node.table_header === "plain" ||
-				LEGACY_TABLE_STYLE_KEYS.some((key) => node[key])
-			)
-				add(__("Table styling"));
-			for (const col of node.table_columns || []) {
-				if (col.merged_fields?.length) add(__("Merged table columns"));
-				if ((col.column_condition || "").trim()) add(__("Table column conditions"));
-			}
-		}
-	}
 	if (styled_fields.length) add(__("Custom CSS on fields: {0}", [list_names(styled_fields)]));
 	return blockers;
 }
@@ -231,7 +178,8 @@ export function create_default_layout(meta, print_format) {
 	};
 
 	let section = null,
-		column = null;
+		column = null,
+		skip = false;
 
 	function set_column(df) {
 		if (!section) {
@@ -274,8 +222,15 @@ export function create_default_layout(meta, print_format) {
 			continue;
 		}
 
-		if (df.fieldtype === "Section Break") {
-			set_section(df);
+		if (df.fieldtype === "Section Break" || df.fieldtype === "Tab Break") {
+			skip = !!df.print_hide;
+			if (skip) {
+				section = column = null;
+			} else {
+				set_section(df.fieldtype === "Section Break" ? df : undefined);
+			}
+		} else if (skip) {
+			continue;
 		} else if (df.fieldtype === "Column Break") {
 			set_column(df);
 		} else if (df.label && is_printable_docfield(df)) {
@@ -441,7 +396,7 @@ export const FIELD_PLUCK_KEYS = [
 const ZONE_FIELD_PLUCK_KEYS = FIELD_PLUCK_KEYS.filter(
 	(key) => key !== "table_cell_padding" && key !== "table_radius"
 );
-export const ZONE_KEYS = ["columns", "gap", "justify", "field_orientation"];
+export const ZONE_KEYS = ["columns", "gap", "justify", "field_orientation", "show_on"];
 
 export function serialize_layout(layout) {
 	layout.sections = layout.sections
@@ -539,14 +494,14 @@ export function thumb_hue(text) {
 	return ((idx < 0 ? 0 : idx) * 37) % 360;
 }
 
-export async function render_jinja_html(html, doctype, docname) {
+export async function render_jinja_html(html, doctype, docname, global_variables) {
 	if (!html) return html;
 	if (!html.includes("{{") && !html.includes("{%")) return html;
 	if (!doctype || !docname) return html;
 	try {
 		const r = await frappe.call({
 			method: "frappe.utils.print_format_generator.render_jinja_template",
-			args: { template: html, doctype, docname },
+			args: { template: html, doctype, docname, global_variables },
 			silent: 1,
 		});
 		return r.message ?? html;
@@ -745,6 +700,22 @@ export function get_image_dimensions(src) {
 }
 
 // Option lists shared by the inspectors
+export function text_field_paths(text, meta) {
+	return [...(text || "").matchAll(/\{([\w.]+)\}/g)]
+		.map((m) => m[1])
+		.filter((path) => {
+			const [fieldname, target] = path.split(".");
+			const df = meta?.fields?.find((f) => f.fieldname === fieldname);
+			if (!target) return (!!df && df.fieldtype !== "Table") || fieldname === "name";
+			return (
+				df?.fieldtype === "Link" &&
+				!!frappe
+					.get_meta(df.options)
+					?.fields?.some((f) => f.fieldname === target && f.fieldtype !== "Table")
+			);
+		});
+}
+
 export function value_field_opts(fields) {
 	return (fields || [])
 		.filter((f) => !frappe.model.no_value_type.includes(f.fieldtype))

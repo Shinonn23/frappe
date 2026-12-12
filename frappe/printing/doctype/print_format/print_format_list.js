@@ -1,6 +1,10 @@
 frappe.listview_settings["Print Format"] = {
 	add_fields: ["print_format_builder_beta", "custom_format", "print_format_for", "standard"],
 
+	// Builder formats open in the builder; everything else (custom HTML, JS, raw,
+	// Report, Print Designer) keeps the form. Standard builder formats open in the
+	// builder only in developer mode — production users get the form and its
+	// "Please duplicate this to make changes" guidance.
 	get_form_link(doc) {
 		if (
 			doc.print_format_builder_beta &&
@@ -8,13 +12,14 @@ frappe.listview_settings["Print Format"] = {
 			doc.print_format_for !== "Report" &&
 			(doc.standard !== "Yes" || frappe.boot.developer_mode)
 		) {
-			return `/desk/print-format-builder-beta/${encodeURIComponent(doc.name)}`;
+			return `/desk/print-format-builder/${encodeURIComponent(doc.name)}`;
 		}
 		return `/desk/print-format/${encodeURIComponent(doc.name)}`;
 	},
 
 	primary_action() {
 		const dev = !!frappe.boot.developer_mode;
+		// carry the list's active doc_type/report filter into the dialog, like New does
 		const active = Object.fromEntries(
 			(cur_list?.filter_area?.get() || [])
 				.filter((f) => ["doc_type", "report"].includes(f[1]) && f[2] === "=")
@@ -35,6 +40,7 @@ frappe.listview_settings["Print Format"] = {
 				fieldtype: "Link",
 				options: "DocType",
 				default: active.doc_type || "",
+				get_query: () => ({ filters: { istable: 0 } }),
 				depends_on: 'eval:doc.print_format_for !== "Report"',
 				mandatory_depends_on: 'eval:doc.print_format_for !== "Report"',
 			},
@@ -54,6 +60,7 @@ frappe.listview_settings["Print Format"] = {
 				reqd: 1,
 			},
 			{
+				// Reports have no visual layout, so they are always HTML
 				label: __("Start with"),
 				fieldname: "start_with",
 				fieldtype: "Select",
@@ -73,6 +80,7 @@ frappe.listview_settings["Print Format"] = {
 			},
 		];
 
+		// Standard formats are saved as files in an app — a developer-only concern
 		if (dev) {
 			fields.push(
 				{
@@ -109,6 +117,7 @@ frappe.listview_settings["Print Format"] = {
 					doc.doc_type = values.doc_type;
 				}
 				if (use_html) {
+					// a custom format can't save with empty HTML, so seed a starter
 					doc.custom_format = 1;
 					if (for_report) doc.print_format_type = values.print_format_type || "JS";
 					doc.html = `<div class="print-format">\n\t<h3>${frappe.utils.escape_html(
@@ -124,8 +133,9 @@ frappe.listview_settings["Print Format"] = {
 
 				return frappe.db.insert(doc).then((saved) => {
 					dialog.hide();
+					// only builder formats open the builder; HTML/Report go to the form
 					if (doc.print_format_builder_beta) {
-						frappe.set_route("print-format-builder-beta", saved.name);
+						frappe.set_route("print-format-builder", saved.name);
 					} else {
 						frappe.set_route("Form", "Print Format", saved.name);
 					}

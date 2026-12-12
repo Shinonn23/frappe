@@ -328,9 +328,9 @@ let page_number_style = computed(() => {
 	--subtle-accent: var(--surface-gray-1);
 	--bg-light-gray: var(--surface-gray-2);
 	--text-color: var(--ink-gray-8);
-	--heading-color: var(--ink-gray-9);
 	--text-muted: var(--ink-gray-6);
 	--border-color: var(--outline-gray-1);
+	--heading-color: var(--ink-gray-9);
 	color: var(--text-muted);
 	position: relative;
 	isolation: isolate;

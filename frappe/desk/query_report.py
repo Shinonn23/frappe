@@ -68,9 +68,12 @@ def get_report_doc(report_name, user=None):
 
 def get_permitted_report_print_format(print_format: str) -> frappe._dict:
 	"""Resolve an enabled Report print format, enforcing the report it belongs to."""
+	filters = {"name": print_format, "disabled": 0, "print_format_for": "Report"}
+	if modules := frappe.get_hooks("document_print_format_modules"):
+		filters["module"] = ["in", modules]
 	pf = frappe.db.get_value(
 		"Print Format",
-		{"name": print_format, "disabled": 0, "print_format_for": "Report"},
+		filters,
 		["report", "html", "css", "print_format_type"],
 		as_dict=True,
 	)

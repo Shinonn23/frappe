@@ -4,11 +4,11 @@ import os
 import re
 import unittest
 from typing import TYPE_CHECKING, ClassVar
-from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.utils import flt
+from frappe.utils.logging import get_log_db
 
 if TYPE_CHECKING:
 	from frappe.printing.doctype.print_format.print_format import PrintFormat
@@ -16,16 +16,12 @@ if TYPE_CHECKING:
 
 class TestPrintFormat(IntegrationTestCase):
 	def test_print_user(self, style=None):
+		# The default (Standard) print now renders through the new builder's renderer.
 		print_html = frappe.get_print("User", "Administrator", style=style)
-		self.assertTrue("<label>First Name: </label>" in print_html)
-		self.assertTrue(re.findall(r'<div class="col-xs-[^"]*">[\s]*administrator[\s]*</div>', print_html))
+		self.assertIn('class="print-format-doc', print_html)
+		self.assertIn("First Name", print_html)
+		self.assertIn('<div class="value">', print_html)
 		return print_html
-
-	def test_print_user_standard(self):
-		print_html = self.test_print_user("Standard")
-		self.assertTrue(re.findall(r"\.print-format {[\s]*font-size: 9pt;", print_html))
-		self.assertFalse(re.findall(r"th {[\s]*background-color: #eee;[\s]*}", print_html))
-		self.assertFalse("font-family: serif;" in print_html)
 
 	def test_print_user_modern(self):
 		print_html = self.test_print_user("Modern")
@@ -34,45 +30,6 @@ class TestPrintFormat(IntegrationTestCase):
 	def test_print_user_classic(self):
 		print_html = self.test_print_user("Classic")
 		self.assertTrue("/* classic format: for-test */" in print_html)
-
-	def test_onload_resolves_pdf_generator(self):
-		classic = frappe.get_doc(
-			{"doctype": "Print Format", "doc_type": "ToDo", "print_format_builder": 1, "pdf_generator": None}
-		)
-		classic.onload()
-		self.assertEqual(
-			classic.get_onload("pdf_generator"), frappe.db.get_single_value("Print Settings", "pdf_generator")
-		)
-
-		beta = frappe.get_doc(
-			{
-				"doctype": "Print Format",
-				"doc_type": "ToDo",
-				"print_format_builder_beta": 1,
-				"pdf_generator": "wkhtmltopdf",
-			}
-		)
-		beta.onload()
-		self.assertEqual(beta.get_onload("pdf_generator"), "chrome")
-
-	def test_builder_format_switched_to_custom_format_saves(self):
-		self.addCleanup(frappe.set_user, "Administrator")
-		frappe.set_user("test@example.com")
-		doc = frappe.get_doc(
-			{
-				"doctype": "Print Format",
-				"name": "_Test Custom Builder Format",
-				"doc_type": "ToDo",
-				"standard": "No",
-				"print_format_builder_beta": 1,
-				"format_data": frappe.as_json(beta_layout()),
-			}
-		).insert()
-		self.addCleanup(doc.delete)
-
-		doc.update({"custom_format": 1, "print_format_builder_beta": 0, "html": "<p>{{ doc.name }}</p>"})
-		doc.save()
-		self.assertEqual(frappe.parse_json(doc.format_data), beta_layout())
 
 	@unittest.skipUnless(
 		os.access(frappe.get_app_path("frappe"), os.W_OK), "Only run if frappe app paths is writable"
@@ -92,6 +49,7 @@ class TestPrintFormat(IntegrationTestCase):
 		doc_dict = doc.as_dict(no_nulls=True, convert_dates_to_str=True)
 
 		self.assertTrue(os.path.exists(exported_doc_path))
+		self.assertFalse(os.path.exists(os.path.join(os.path.dirname(exported_doc_path), "__init__.py")))
 
 		with open(exported_doc_path) as f:
 			exported_doc = frappe.parse_json(f.read())
@@ -104,14 +62,6 @@ class TestPrintFormat(IntegrationTestCase):
 		self.addCleanup(os.remove, exported_doc_path)
 
 
-def beta_layout(*fields, header=None, footer=None):
-	return {
-		"sections": [{"label": "", "columns": [{"label": "", "fields": list(fields)}]}],
-		"header": header if header is not None else {"columns": []},
-		"footer": footer if footer is not None else {"columns": []},
-	}
-
-
 class TestPrintFormatBuilderElements(IntegrationTestCase):
 	"""Image and Barcode layout elements of the beta print format builder."""
 
@@ -121,6 +71,11 @@ class TestPrintFormatBuilderElements(IntegrationTestCase):
 		from frappe.utils.print_format_generator import get_html
 
 		frappe.delete_doc("Print Format", self.FORMAT_NAME, force=True, ignore_missing=True)
+		format_data = {
+			"sections": [{"label": "", "columns": [{"label": "", "fields": [df]}]}],
+			"header": {"columns": []},
+			"footer": {"columns": []},
+		}
 		frappe.get_doc(
 			{
 				"doctype": "Print Format",
@@ -128,7 +83,7 @@ class TestPrintFormatBuilderElements(IntegrationTestCase):
 				"doc_type": "User",
 				"standard": "No",
 				"print_format_builder_beta": 1,
-				"format_data": frappe.as_json(beta_layout(df)),
+				"format_data": frappe.as_json(format_data),
 			}
 		).insert()
 		self.addCleanup(frappe.delete_doc, "Print Format", self.FORMAT_NAME, force=True)
@@ -141,6 +96,7 @@ class TestPrintFormatBuilderElements(IntegrationTestCase):
 		self.assertIn("width: 40mm", html)
 		self.assertIn("field-align-center", html)
 
+		# no source -> block is skipped entirely
 		self.assertNotIn("print-image", self.render(df | {"image_url": ""}))
 
 	def test_date_format_overrides_system_format(self):
@@ -150,7 +106,7 @@ class TestPrintFormatBuilderElements(IntegrationTestCase):
 		user = frappe.get_doc(
 			{
 				"doctype": "User",
-				"email": f"date_format_{frappe.generate_hash(length=6)}@example.com",
+				"email": f"date_format_{frappe.generate_hash(length=8)}@example.com",
 				"first_name": "Date Format",
 				"birth_date": "2026-02-11",
 				"send_welcome_email": 0,
@@ -229,6 +185,7 @@ class TestPrintFormatBuilderElements(IntegrationTestCase):
 		self.assertIn('cell-line--muted">paid<', html)
 
 	def test_allow_page_break_marks_field_breakable(self):
+		# the class name also lives in the stylesheet, so assert on the body markup only
 		def body(html):
 			return html.split("<body", 1)[-1]
 
@@ -248,17 +205,44 @@ class TestPrintFormatBuilderElements(IntegrationTestCase):
 				"width": "50mm",
 			}
 		)
-		self.assertIn('data-barcode-value="TEST-123"', html)
-		self.assertIn('"format": "CODE39"', html)
-		self.assertIn('"displayValue": false', html)
+		self.assertIn('src="data:image/svg+xml;base64,', html)
 		self.assertIn("width: 50mm", html)
-		self.assertIn("print.bundle", html)
-		self.assertIn("render_barcode", html)
+		self.assertNotIn("data-barcode-value", html)
 
+		# value bound to a doc field
 		html = self.render(df | {"barcode_field": "name", "barcode_format": "CODE128"})
-		self.assertIn('data-barcode-value="Administrator"', html)
+		self.assertIn('src="data:image/svg+xml;base64,', html)
 
-		self.assertNotIn("print-barcode", self.render(df | {"barcode_value": ""}))
+		# a value the format cannot encode prints nothing
+		self.assertNotIn(
+			'class="field print-barcode',
+			self.render(df | {"barcode_value": "a*b", "barcode_format": "CODE39"}),
+		)
+
+		# no value -> block is skipped entirely
+		self.assertNotIn('class="field print-barcode', self.render(df | {"barcode_value": ""}))
+
+	def test_ean_barcode_rejects_a_wrong_check_digit(self):
+		from frappe.utils.print_format_generator import get_barcode
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		self.assertTrue(get_barcode("5901234123457", "EAN13"))
+		self.assertIsNone(get_barcode("5901234123450", "EAN13"))
+
+	def test_isbn_barcode_accepts_hyphens(self):
+		from frappe.utils.print_format_generator import get_barcode
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		self.assertEqual(get_barcode("978-0-306-40615-7", "ISBN13"), get_barcode("9780306406157", "ISBN13"))
+
+	def test_gs1_barcode_with_brackets_prints_nothing(self):
+		from frappe.utils.print_format_generator import get_barcode
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		self.assertIsNone(get_barcode("(01)09501101530003", "GS1_128"))
 
 	def test_qr_code(self):
 		import base64
@@ -276,6 +260,7 @@ class TestPrintFormatBuilderElements(IntegrationTestCase):
 				"align": "right",
 			}
 		)
+		# QR renders server-side as an embedded SVG image, no client-side JsBarcode svg
 		self.assertIn('src="data:image/svg+xml;base64,', html)
 		self.assertIn("field-align-right", html)
 		self.assertNotIn("<svg data-barcode-value", html)
@@ -284,6 +269,12 @@ class TestPrintFormatBuilderElements(IntegrationTestCase):
 		prefix = "data:image/svg+xml;base64,"
 		self.assertTrue(data_uri.startswith(prefix))
 		self.assertIn(b"<svg", base64.b64decode(data_uri[len(prefix) :]))
+
+	def test_qr_code_returns_nothing_when_the_value_does_not_fit(self):
+		from frappe.utils.print_format_generator import get_qr_code
+
+		with self.set_user("test@example.com"):
+			self.assertIsNone(get_qr_code("x" * 1274))
 
 
 class TestPrintFormatHardening(IntegrationTestCase):
@@ -314,6 +305,12 @@ class TestPrintFormatHardening(IntegrationTestCase):
 		self.make(layout, **kwargs)
 		return get_html("User", "Administrator", self.NAME)
 
+	@staticmethod
+	def layout(*fields, **section):
+		sec = {"label": "", "columns": [{"label": "", "fields": list(fields)}]}
+		sec.update(section)
+		return {"sections": [sec], "header": {"columns": []}, "footer": {"columns": []}}
+
 	DATA: ClassVar[dict] = {"label": "First Name", "fieldname": "first_name", "fieldtype": "Data"}
 
 	def test_malformed_layout_renders_empty_instead_of_erroring(self):
@@ -330,33 +327,40 @@ class TestPrintFormatHardening(IntegrationTestCase):
 
 	def test_broken_condition_is_rejected_on_save(self):
 		with self.assertRaises(frappe.ValidationError):
-			self.make(beta_layout({**self.DATA, "visible_if": "doc.first_name ==== 'x'"}))
+			self.make(self.layout({**self.DATA, "visible_if": "doc.first_name ==== 'x'"}))
 
-		self.make(beta_layout({**self.DATA, "visible_if": "   "}))
+		self.make(self.layout({**self.DATA, "visible_if": "   "}))
 
 	def test_runtime_condition_failure_shows_field_and_logs(self):
-		before = frappe.db.count("Error Log")
-		html = self.render(beta_layout({**self.DATA, "label": "PROBE", "visible_if": "doc.nope.nope"}))
+		# Matched exactly on this print format's own failure title. The log database is
+		# shared with every other process on the site, so neither a global count nor a
+		# prefix match is stable here.
+		condition_errors = {"method": f"Print format condition failed: {self.NAME}"}
+		before = get_log_db().count("Error Log", condition_errors)
+		html = self.render(self.layout({**self.DATA, "label": "PROBE", "visible_if": "doc.nope.nope"}))
 		self.assertIn("PROBE", html)
-		self.assertGreater(frappe.db.count("Error Log"), before)
+		self.assertGreater(get_log_db().count("Error Log", condition_errors), before)
 
 	def test_malformed_table_columns_do_not_crash(self):
 		table = {"label": "T", "fieldname": "roles", "fieldtype": "Table", "options": "Has Role"}
 		for table_columns in (["nope", 3], "nope", {"a": 1}, 7, ""):
 			with self.subTest(table_columns=table_columns):
-				html = self.render(beta_layout({**table, "table_columns": table_columns}))
+				html = self.render(self.layout({**table, "table_columns": table_columns}))
 				self.assertIn("print-format-doc", html)
 
 	def test_non_string_condition_does_not_crash(self):
 		for condition in (5, ["a"], {"a": 1}):
 			with self.subTest(condition=condition):
-				html = self.render(beta_layout({**self.DATA, "label": "PROBE", "visible_if": condition}))
+				html = self.render(self.layout({**self.DATA, "label": "PROBE", "visible_if": condition}))
 				self.assertIn("PROBE", html)
 
 	def test_failing_row_condition_logs_once_not_once_per_row(self):
-		frappe.db.delete("Error Log")
+		# Matched exactly on this print format's own failure title, and counted as a delta:
+		# the log database is shared with every other process on the site.
+		condition_errors = {"method": f"Print format condition failed: {self.NAME}"}
+		before = get_log_db().count("Error Log", condition_errors)
 		self.render(
-			beta_layout(
+			self.layout(
 				{
 					"label": "T",
 					"fieldname": "roles",
@@ -370,11 +374,11 @@ class TestPrintFormatHardening(IntegrationTestCase):
 			)
 		)
 		self.assertGreater(frappe.db.count("Has Role", {"parent": "Administrator"}), 1)
-		self.assertEqual(frappe.db.count("Error Log"), 1)
+		self.assertEqual(get_log_db().count("Error Log", condition_errors) - before, 1)
 
 	def test_labels_are_escaped(self):
 		payload = "<script>alert(1)</script>"
-		self.assertNotIn(payload, self.render(beta_layout({**self.DATA, "label": payload})))
+		self.assertNotIn(payload, self.render(self.layout({**self.DATA, "label": payload})))
 		self.assertNotIn(
 			payload,
 			self.render(
@@ -388,7 +392,7 @@ class TestPrintFormatHardening(IntegrationTestCase):
 		self.assertNotIn(
 			payload,
 			self.render(
-				beta_layout(
+				self.layout(
 					{
 						"label": "T",
 						"fieldname": "roles",
@@ -401,24 +405,6 @@ class TestPrintFormatHardening(IntegrationTestCase):
 				)
 			),
 		)
-
-	def test_string_zone_normalised(self):
-		"""A v16 layout stores header and footer as HTML strings; they must print as a zone."""
-		from frappe.utils.print_format_generator import PrintFormatGenerator, zone_from_html
-
-		zone = zone_from_html("<p>Zone {{ doc.name }}</p>")
-		self.assertEqual(zone["columns"][0]["fields"][0]["fieldname"], "_zone_html")
-		self.assertEqual(zone_from_html("   "), {"columns": [{"label": "", "fields": []}]})
-
-		pf = self.make(
-			beta_layout(self.DATA, header="<p>HEADER {{ doc.name }}</p>", footer="<p>FOOTER-TEXT</p>")
-		)
-		generator = PrintFormatGenerator(pf, frappe.get_doc("User", "Administrator"), no_letterhead=1)
-		header = generator.layout["header"]
-		self.assertEqual(header["columns"][0]["fields"][0]["fieldname"], "_zone_html")
-		html = generator.get_html_preview()
-		self.assertIn("HEADER Administrator", html)
-		self.assertIn("FOOTER-TEXT", html)
 
 
 class TestClassicConverter(IntegrationTestCase):
@@ -540,10 +526,13 @@ class TestClassicConverter(IntegrationTestCase):
 				"name": self.FORMAT_NAME,
 				"doc_type": "User",
 				"standard": "No",
-				"print_format_builder": 1,
 				"format_data": frappe.as_json(self.CLASSIC_FORMAT_DATA),
 			}
 		).insert()
+		doc.db_set(
+			{"print_format_builder": 1, "print_format_builder_beta": 0, "pdf_generator": "wkhtmltopdf"}
+		)
+		doc.reload()
 		self.addCleanup(frappe.delete_doc, "Print Format", self.FORMAT_NAME, force=True)
 		return doc
 
@@ -583,18 +572,66 @@ class TestClassicConverter(IntegrationTestCase):
 			self.assertIn("first_name", names)
 			self.assertNotIn("last_name", names)
 
-	def test_default_layout_skips_no_value_fields(self):
-		from frappe.printing.doctype.print_format.classic_converter import create_default_layout
+	def test_default_layout_has_document_heading(self):
+		"""The default (no custom format) print keeps the classic document heading:
+		select_print_heading / print_heading / doctype, plus the document name."""
+		from frappe.printing.doctype.print_format.classic_converter import (
+			create_default_layout,
+			get_default_print_format,
+		)
+		from frappe.utils.print_format_generator import PrintFormatGenerator
 
-		fields = [
-			frappe._dict(fieldtype="Tab Break", fieldname="details_tab", label="Details"),
-			frappe._dict(fieldtype="Data", fieldname="first_name", label="First"),
-			frappe._dict(fieldtype="Button", fieldname="reset", label="Reset"),
-			frappe._dict(fieldtype="Table", fieldname="roles", label="Roles", options="Has Role"),
+		layout = create_default_layout(frappe.get_meta("ToDo"))
+		heading = layout["header"]["columns"][0]["fields"][0]
+		self.assertEqual(heading["fieldtype"], "HTML")
+		self.assertEqual(heading["fieldname"], "print_heading_template")
+
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "Heading test"}).insert(
+			ignore_permissions=True
+		)
+		self.addCleanup(todo.delete, ignore_permissions=True)
+
+		generator = PrintFormatGenerator(get_default_print_format("ToDo"), todo)
+		html = generator.get_html_preview()
+		self.assertIn('<div class="print-heading">', html)
+		self.assertIn("<div>ToDo</div>", html)
+		self.assertIn(f'<small class="sub-heading">{todo.name}</small>', html)
+
+	def test_default_layout_follows_before_print(self):
+		from frappe.printing.doctype.print_format.classic_converter import get_default_print_format
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "Before print test"}).insert()
+		self.addCleanup(todo.delete, ignore_permissions=True)
+		priority = todo.meta.get_field("priority")
+		self.addCleanup(priority.set, "print_hide", priority.print_hide)
+		todo.before_print = lambda settings: priority.set("print_hide", 1)
+
+		generator = PrintFormatGenerator(get_default_print_format("ToDo"), todo)
+		fieldnames = [
+			f["fieldname"] for s in generator.layout["sections"] for c in s["columns"] for f in c["fields"]
 		]
-		layout = create_default_layout(frappe._dict(fields=fields))
-		names = [f["fieldname"] for s in layout["sections"] for c in s["columns"] for f in c["fields"]]
-		self.assertEqual(names, ["first_name", "roles"])
+		self.assertNotIn("priority", fieldnames)
+
+	def test_layout_drops_fields_hidden_in_before_print(self):
+		from frappe.printing.doctype.print_format.classic_converter import get_default_print_format
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "Before print test"}).insert()
+		self.addCleanup(todo.delete, ignore_permissions=True)
+		priority = todo.meta.get_field("priority")
+		self.addCleanup(priority.delete_key, "__print_hide")
+		todo.before_print = lambda settings: priority.set("__print_hide", 1)
+
+		generator = PrintFormatGenerator(get_default_print_format("ToDo"), todo)
+		fieldnames = [
+			f["fieldname"] for s in generator.layout["sections"] for c in s["columns"] for f in c["fields"]
+		]
+		self.assertNotIn("priority", fieldnames)
 
 	def test_print_width_mapping(self):
 		from frappe.printing.doctype.print_format.classic_converter import (
@@ -614,23 +651,22 @@ class TestClassicConverter(IntegrationTestCase):
 		self.assertEqual([c["width"] for c in distribute_widths(oversized)], [40.0, 60.0])
 
 	def test_uses_beta_renderer(self):
-		"""Only the beta flag routes to the new renderer; classic layouts keep the standard template."""
 		from frappe.printing.doctype.print_format.classic_converter import uses_beta_renderer
 
 		classic = frappe._dict(print_format_builder=1, format_data="[]")
 		beta = frappe._dict(print_format_builder_beta=1, format_data="{}")
-		custom = frappe._dict(custom_format=1, print_format_builder_beta=1, format_data="{}")
-		designer = frappe._dict(print_designer=1, print_format_builder_beta=1, format_data="{}")
+		custom = frappe._dict(custom_format=1, format_data="[]")
 		self.assertFalse(uses_beta_renderer(None))
 		self.assertFalse(uses_beta_renderer(frappe._dict(print_format_builder=1)))
-		self.assertFalse(uses_beta_renderer(classic))
 		self.assertFalse(uses_beta_renderer(custom))
-		self.assertFalse(uses_beta_renderer(designer))
+		self.assertTrue(uses_beta_renderer(classic))
 		self.assertTrue(uses_beta_renderer(beta))
 
 	def test_standard_jinja_format_stays_off_the_beta_renderer(self):
 		from frappe.printing.doctype.print_format.classic_converter import uses_beta_renderer
 
+		# app-shipped Jinja format: html lives in the module's .html file, so there is
+		# no format_data for the beta renderer to read
 		doc = frappe.new_doc("Print Format")
 		doc.name = "_Test Standard Jinja Format"
 		doc.doc_type = "User"
@@ -642,18 +678,31 @@ class TestClassicConverter(IntegrationTestCase):
 		self.assertEqual(doc.print_format_builder_beta, 0)
 		self.assertFalse(uses_beta_renderer(doc))
 
+		# rows flipped before the before_save fix are still in the wild — the flag
+		# alone must not route a layout-less standard format to the beta renderer
 		doc.print_format_builder_beta = 1
 		self.assertFalse(uses_beta_renderer(doc))
 		doc.format_data = '{"sections": []}'
 		self.assertTrue(uses_beta_renderer(doc))
 
-	def test_classic_format_keeps_rendering_through_standard_template(self):
-		self.make_classic_format()
-		html = frappe.get_print("User", "Administrator", print_format=self.FORMAT_NAME)
+	def test_print_designer_format_stays_off_the_beta_renderer(self):
+		from frappe.printing.doctype.print_format.classic_converter import uses_beta_renderer
 
-		self.assertNotIn("print-format-doc", html)
-		self.assertIn("<p>Jinja: Administrator</p>", html)
-		self.assertIn("print-heading", html)
+		doc = frappe.new_doc("Print Format")
+		doc.name = "_Test Print Designer Format"
+		doc.doc_type = "User"
+		doc.module = "Core"
+		doc.custom_format = 0
+		doc.print_designer = 1
+		doc.format_data = '{"header": [], "body": []}'
+		doc.before_save()
+
+		self.assertEqual(doc.print_format_builder_beta, 0)
+		self.assertFalse(uses_beta_renderer(doc))
+
+		# rows already flipped on insert must not reach the beta renderer either
+		doc.print_format_builder_beta = 1
+		self.assertFalse(uses_beta_renderer(doc))
 
 	def test_convert_print_format_document(self):
 		from frappe.printing.doctype.print_format.classic_converter import convert_print_format
@@ -666,13 +715,80 @@ class TestClassicConverter(IntegrationTestCase):
 		self.assertEqual(doc.print_format_builder_beta, 1)
 		self.assertEqual(doc.pdf_generator, "chrome")
 		self.assertEqual(doc.page_number, "Bottom Center")
-		self.assertEqual(frappe.parse_json(doc.classic_format_data)["format_data"], self.CLASSIC_FORMAT_DATA)
+		self.assertEqual(frappe.parse_json(doc.classic_format_data), self.CLASSIC_FORMAT_DATA)
 		self.assertEqual(frappe.parse_json(doc.format_data), self.EXPECTED_BETA_LAYOUT)
 
+		# re-running converts from the backup, not the already-converted layout
 		self.assertEqual(convert_print_format(doc), dropped)
 		self.assertEqual(frappe.parse_json(doc.format_data), self.EXPECTED_BETA_LAYOUT)
 
+	def test_classic_format_renders_via_beta_renderer(self):
+		self.make_classic_format()
+		html = frappe.get_print("User", "Administrator", print_format=self.FORMAT_NAME)
+
+		self.assertIn("print-format-doc", html)
+		self.assertIn("<p>Jinja: Administrator</p>", html)
+		self.assertIn('data-fieldname="first_name"', html)
+		self.assertIn('data-fieldname="roles"', html)
+		self.assertIn('data-fieldname="idx"', html)
+		self.assertIn("print-heading", html)
+
+	def test_classic_format_prints_on_receipt_paper(self):
+		import io
+
+		from pypdf import PdfReader
+
+		print_format = frappe.get_doc(
+			{
+				"doctype": "Print Format",
+				"name": "_Test Classic Receipt",
+				"doc_type": "ToDo",
+				"standard": "No",
+				"print_format_builder": 1,
+				"paper_size": "Receipt 80 mm",
+				"format_data": frappe.as_json([{"fieldname": "description", "print_hide": 0}]),
+			}
+		).insert()
+		self.addCleanup(print_format.delete)
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "Receipt test"}).insert()
+
+		pdf = frappe.get_print("ToDo", todo.name, print_format=print_format.name, as_pdf=True)
+		page = PdfReader(io.BytesIO(pdf)).pages[0]
+		self.assertAlmostEqual(float(page.mediabox.width), 80 / 25.4 * 72, delta=1)
+		self.assertLess(float(page.mediabox.height), 297 / 25.4 * 72)
+
+	def test_zero_font_size_renders_at_default(self):
+		# app-shipped classic fixtures carry no font_size, which lands as 0 — the
+		# stylesheet must not emit font-size: 0px or the whole page is invisible
+		self.make_classic_format()
+		frappe.db.set_value("Print Format", self.FORMAT_NAME, "font_size", 0)
+		html = frappe.get_print("User", "Administrator", print_format=self.FORMAT_NAME)
+		self.assertNotIn("font-size: 0px", html)
+		self.assertIn("font-size: 14px", html)
+
+	def test_migrate_all_classic_formats(self):
+		from frappe.printing.doctype.print_format.classic_converter import migrate_all_classic_formats
+
+		self.make_classic_format()
+		report = migrate_all_classic_formats()
+
+		self.assertIn(self.FORMAT_NAME, report)
+		doc = frappe.get_doc("Print Format", self.FORMAT_NAME)
+		self.assertEqual(doc.print_format_builder_beta, 1)
+		self.assertEqual(doc.print_format_builder, 0)
+		# original classic array is preserved as a backup for rollback
+		self.assertEqual(frappe.parse_json(doc.classic_format_data), self.CLASSIC_FORMAT_DATA)
+
+		# idempotent: re-running re-converts from the backup and stays beta
+		migrate_all_classic_formats()
+		doc.reload()
+		self.assertEqual(doc.print_format_builder_beta, 1)
+		self.assertEqual(frappe.parse_json(doc.classic_format_data), self.CLASSIC_FORMAT_DATA)
+
 	def test_converted_sections_get_spacing(self):
+		"""Classic put the gap in its markup; the conversion has to store one."""
 		from frappe.printing.doctype.print_format.classic_converter import (
 			CONVERTED_SECTION_GAP_PX,
 			convert_classic_to_beta,
@@ -686,15 +802,13 @@ class TestClassicConverter(IntegrationTestCase):
 		]
 		layout, _dropped = convert_classic_to_beta(classic, frappe.get_meta("User"))
 
+		# the first section sits under the header, which already has its own gap
 		self.assertIsNone(layout["sections"][0].get("margin"))
 		self.assertEqual(layout["sections"][1]["margin"]["top"], CONVERTED_SECTION_GAP_PX)
 
-	def test_repair_skips_sections_edited_since_conversion(self):
-		from frappe.printing.doctype.print_format.classic_converter import (
-			CONVERTED_SECTION_GAP_PX,
-			add_section_spacing,
-			widen_serial_column,
-		)
+	def test_spacing_patch_skips_sections_edited_since_conversion(self):
+		from frappe.patches.v16_0.repair_converted_print_formats import add_section_spacing
+		from frappe.printing.doctype.print_format.classic_converter import CONVERTED_SECTION_GAP_PX
 
 		layout = {
 			"sections": [
@@ -703,6 +817,7 @@ class TestClassicConverter(IntegrationTestCase):
 				{"label": "tuned", "columns": [], "margin": {"top": 40}},
 			]
 		}
+		# one tuned section means someone has been in the builder — leave it all alone
 		self.assertFalse(add_section_spacing(layout))
 		self.assertIsNone(layout["sections"][1].get("margin"))
 		self.assertEqual(layout["sections"][2]["margin"]["top"], 40)
@@ -715,15 +830,13 @@ class TestClassicConverter(IntegrationTestCase):
 			]
 		}
 		self.assertTrue(add_section_spacing(untouched))
+		# the first section sits under the header, which already has its own gap
 		self.assertIsNone(untouched["sections"][0].get("margin"))
 		self.assertEqual(untouched["sections"][1]["margin"]["top"], CONVERTED_SECTION_GAP_PX)
-		self.assertFalse(add_section_spacing(untouched))
+		self.assertEqual(untouched["sections"][2]["margin"]["top"], CONVERTED_SECTION_GAP_PX)
 
-		columns = [{"fieldname": "idx", "width": 5.33}, {"fieldname": "role", "width": 94.67}]
-		self.assertTrue(widen_serial_column(columns))
-		self.assertEqual(columns[0]["width"], 10)
-		self.assertEqual(columns[1]["width"], 90.0)
-		self.assertFalse(widen_serial_column(columns))
+		# re-running changes nothing
+		self.assertFalse(add_section_spacing(untouched))
 
 	def test_conversion_fills_numeric_fields_left_empty(self):
 		from frappe.printing.doctype.print_format.classic_converter import (
@@ -748,250 +861,271 @@ class TestClassicConverter(IntegrationTestCase):
 		self.assertEqual(doc.margin_left, 3)
 		self.assertEqual(doc.margin_right, 0)
 
-	CONVERTED_FIELDS_BEFORE: ClassVar[dict] = {
-		"pdf_generator": None,
-		"page_number": None,
-		"font_size": 0,
-		"margin_top": 0,
-		"margin_bottom": 0,
-		"margin_left": 0,
-		"margin_right": 0,
-	}
-
-	def test_convert_classic_keeps_backup_and_restores(self):
-		from frappe.printing.doctype.print_format.classic_converter import CONVERTED_FIELDS
-		from frappe.printing.doctype.print_format.print_format import (
-			convert_to_builder,
-			restore_classic_layout,
-		)
+	def test_repair_converted_print_formats(self):
+		from frappe.patches.v16_0.repair_converted_print_formats import execute
 
 		self.make_classic_format()
-		frappe.db.set_value("Print Format", self.FORMAT_NAME, dict(self.CONVERTED_FIELDS_BEFORE))
-		result = convert_to_builder(self.FORMAT_NAME)
-		self.assertEqual(result["dropped"], ["dropped_field", "another_dropped_field"])
+		from frappe.printing.doctype.print_format.classic_converter import migrate_all_classic_formats
 
+		migrate_all_classic_formats()
+
+		# recreate the pre-fix conversion output: zero font size, 5.33% serial column
 		doc = frappe.get_doc("Print Format", self.FORMAT_NAME)
-		self.assertEqual(doc.print_format_builder_beta, 1)
-		self.assertEqual(doc.print_format_builder, 0)
-		self.assertEqual(doc.pdf_generator, "chrome")
-		self.assertEqual(doc.page_number, "Bottom Center")
-		self.assertEqual(doc.font_size, 14)
-		backup = frappe.parse_json(doc.classic_format_data)
-		self.assertEqual(backup["format_data"], self.CLASSIC_FORMAT_DATA)
-		self.assertEqual(backup["fields"], self.CONVERTED_FIELDS_BEFORE)
-		self.assertEqual(frappe.parse_json(doc.format_data), self.EXPECTED_BETA_LAYOUT)
-		html = frappe.get_print("User", "Administrator", print_format=self.FORMAT_NAME)
-		self.assertIn("print-format-doc", html)
-		self.assertIn("<p>Jinja: Administrator</p>", html)
-
 		layout = frappe.parse_json(doc.format_data)
-		layout["sections"][0]["label"] = "Edited in builder"
-		doc.format_data = frappe.as_json(layout)
-		doc.margin_top = 33
-		doc.save()
-		self.assertRaises(frappe.ValidationError, convert_to_builder, self.FORMAT_NAME)
-		doc = frappe.get_doc("Print Format", self.FORMAT_NAME)
-		self.assertEqual(frappe.parse_json(doc.classic_format_data), backup)
-		self.assertEqual(frappe.parse_json(doc.format_data)["sections"][0]["label"], "Edited in builder")
-		self.assertEqual(doc.margin_top, 33)
-
-		restore_classic_layout(self.FORMAT_NAME)
-		doc = frappe.get_doc("Print Format", self.FORMAT_NAME)
-		self.assertEqual(doc.print_format_builder, 1)
-		self.assertEqual(doc.print_format_builder_beta, 0)
-		self.assertFalse(doc.classic_format_data)
-		self.assertEqual(frappe.parse_json(doc.format_data), self.CLASSIC_FORMAT_DATA)
-		for fieldname in CONVERTED_FIELDS:
-			with self.subTest(fieldname=fieldname):
-				self.assertEqual(doc.get(fieldname), self.CONVERTED_FIELDS_BEFORE[fieldname])
-		html = frappe.get_print("User", "Administrator", print_format=self.FORMAT_NAME)
-		self.assertNotIn("print-format-doc", html)
-		self.assertIn("<p>Jinja: Administrator</p>", html)
-
-		self.assertRaises(frappe.ValidationError, restore_classic_layout, self.FORMAT_NAME)
-
-	def test_standard_format_converts_only_in_developer_mode(self):
-		from frappe.printing.doctype.print_format.print_format import (
-			convert_to_builder,
-			restore_classic_layout,
+		table = layout["sections"][0]["columns"][1]["fields"][1]
+		table["table_columns"][0]["width"] = 5.33
+		table["table_columns"][1]["width"] = 94.67
+		frappe.db.set_value(
+			"Print Format",
+			self.FORMAT_NAME,
+			{"font_size": 0, "format_data": frappe.as_json(layout)},
 		)
 
-		doc = self.make_classic_format()
-		doc.db_set("standard", "Yes")
-		developer_mode = frappe.conf.developer_mode
-		frappe.conf.developer_mode = 0
-		self.addCleanup(setattr, frappe.conf, "developer_mode", developer_mode)
-		self.assertRaises(frappe.ValidationError, convert_to_builder, self.FORMAT_NAME)
-		self.assertEqual(
-			frappe.db.get_value("Print Format", self.FORMAT_NAME, "print_format_builder_beta"), 0
-		)
+		execute()
 
-		frappe.conf.developer_mode = 1
-		convert_to_builder(self.FORMAT_NAME)
-		frappe.conf.developer_mode = 0
-		self.assertRaises(frappe.ValidationError, restore_classic_layout, self.FORMAT_NAME)
-		self.assertEqual(
-			frappe.db.get_value("Print Format", self.FORMAT_NAME, "print_format_builder_beta"), 1
-		)
-
-	def test_hybrid_format_is_refused(self):
-		from frappe.utils.print_format_generator import PrintFormatGenerator
-
-		doc = self.make_classic_format()
-		doc.print_format_builder_beta = 1
-		self.assertRaises(frappe.ValidationError, doc.save)
-
-		doc.db_set("print_format_builder_beta", 1)
 		doc.reload()
-		self.assertRaises(
-			frappe.ValidationError, PrintFormatGenerator, doc, frappe.get_doc("User", "Administrator")
-		)
+		self.assertEqual(doc.font_size, 14)
+		columns = frappe.parse_json(doc.format_data)["sections"][0]["columns"][1]["fields"][1][
+			"table_columns"
+		]
+		self.assertEqual(columns[0]["width"], 10)
+		self.assertEqual(columns[1]["width"], 90.0)
 
-	def test_create_custom_format_based_on_classic_converts(self):
-		from frappe.printing.doctype.print_format.print_format import (
-			create_custom_format,
-			restore_classic_layout,
-		)
+		# already-repaired rows are untouched
+		modified = frappe.db.get_value("Print Format", self.FORMAT_NAME, "format_data")
+		execute()
+		self.assertEqual(frappe.db.get_value("Print Format", self.FORMAT_NAME, "format_data"), modified)
 
-		self.make_classic_format()
-		name = f"_Test From Classic {frappe.generate_hash(length=6)}"
-		doc = create_custom_format("User", name, based_on=self.FORMAT_NAME)
-		self.addCleanup(frappe.delete_doc, "Print Format", name, force=True)
-
-		self.assertEqual(doc.print_format_builder_beta, 1)
-		self.assertEqual(doc.print_format_builder, 0)
-		self.assertEqual(doc.pdf_generator, "chrome")
-		self.assertEqual(frappe.parse_json(doc.format_data), self.EXPECTED_BETA_LAYOUT)
-		self.assertFalse(doc.classic_format_data)
-		self.assertRaises(frappe.ValidationError, restore_classic_layout, name)
-		self.assertEqual(frappe.db.get_value("Print Format", name, "print_format_builder_beta"), 1)
-		source = frappe.get_doc("Print Format", self.FORMAT_NAME)
-		self.assertEqual(source.print_format_builder, 1)
-		self.assertEqual(frappe.parse_json(source.format_data), self.CLASSIC_FORMAT_DATA)
-
-	def test_create_custom_format_copies_source_print_options(self):
-		from frappe.printing.doctype.print_format.classic_converter import convert_print_format
-		from frappe.printing.doctype.print_format.print_format import (
-			COPIED_PRINT_OPTIONS,
-			create_custom_format,
-		)
-
-		options = {
-			"show_section_headings": 1,
-			"line_breaks": 1,
-			"align_labels_right": 1,
-			"font": "Arial",
-			"font_size": 11,
-			"page_number": "Top Center",
-			"margin_top": 25,
-			"margin_left": 5,
-			"css": ".print-format { color: red; }",
-		}
-		source = self.make_classic_format()
-		source.update(options).save()
-		name = f"_Test Copied Options {frappe.generate_hash(length=6)}"
-		doc = create_custom_format("User", name, based_on=self.FORMAT_NAME)
-		self.addCleanup(frappe.delete_doc, "Print Format", name, force=True)
-
-		in_place = frappe.get_doc("Print Format", self.FORMAT_NAME)
-		convert_print_format(in_place)
-		self.assertNotIn("show_label", frappe.parse_json(doc.format_data)["sections"][0])
-		self.assertEqual(frappe.parse_json(doc.format_data), frappe.parse_json(in_place.format_data))
-		for fieldname in COPIED_PRINT_OPTIONS:
-			with self.subTest(fieldname=fieldname):
-				self.assertEqual(doc.get(fieldname), in_place.get(fieldname))
-		self.assertEqual(doc.pdf_generator, "chrome")
-
-	def test_convert_format_without_layout_builds_the_default_layout(self):
-		from frappe.printing.doctype.print_format.classic_converter import convert_print_format
-
-		doc = frappe.new_doc("Print Format")
-		doc.doc_type = "ToDo"
-		doc.name = "_Test Empty Layout"
-		doc.print_format_builder = 1
-		self.assertEqual(convert_print_format(doc), [])
-		layout = frappe.parse_json(doc.format_data)
-		self.assertTrue(layout["sections"])
-		self.assertEqual(doc.print_format_builder_beta, 1)
-		self.assertEqual(doc.pdf_generator, "chrome")
-
-	def test_get_beta_layout_matches_convert_print_format(self):
-		from frappe.printing.doctype.print_format.classic_converter import (
-			NUMERIC_DEFAULT_FIELDS,
-			conversion_values,
-			convert_print_format,
-			create_default_layout,
-			get_beta_layout,
-		)
+	def test_repair_restores_paper_size(self):
+		from frappe.patches.v16_0.repair_converted_print_formats import execute
 
 		doc = self.make_classic_format()
-		doc.update(self.CONVERTED_FIELDS_BEFORE)
-		doc.format_data = frappe.as_json(
-			[
-				{
-					"fieldname": "user_emails",
-					"print_hide": 0,
-					"visible_columns": [
-						{"fieldname": "email_account", "print_hide": 0, "print_width": "50%"},
-						{"fieldname": "email_id", "print_hide": 0, "print_width": "50%"},
-					],
-				}
-			]
+		doc.db_set(
+			{
+				"paper_size": "A5",
+				"print_format_builder_beta": 1,
+				"classic_format_data": doc.format_data,
+				"format_data": frappe.as_json({"sections": []}),
+			}
 		)
-		doc.save()
-		converted = frappe.get_doc("Print Format", self.FORMAT_NAME)
-		convert_print_format(converted)
-		result = get_beta_layout(self.FORMAT_NAME)
-		self.assertEqual(result["layout"], frappe.parse_json(converted.format_data))
-		self.assertEqual(result["values"], conversion_values(converted))
-		self.assertEqual(result["values"]["pdf_generator"], "chrome")
-		self.assertEqual(result["values"]["page_number"], "Bottom Center")
-		self.assertEqual(result["values"]["print_format_builder_beta"], 1)
-		meta = frappe.get_meta("Print Format")
-		for fieldname in NUMERIC_DEFAULT_FIELDS:
-			self.assertEqual(result["values"][fieldname], flt(meta.get_field(fieldname).default))
-		table = result["layout"]["sections"][0]["columns"][0]["fields"][0]
-		self.assertEqual([c["width"] for c in table["table_columns"]], [10, 45, 45])
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
 
-		doc.db_set("format_data", None)
-		result = get_beta_layout(self.FORMAT_NAME)
-		self.assertEqual(result["layout"], create_default_layout(frappe.get_meta("User")))
-		self.assertEqual(result["dropped"], [])
+		execute()
+
+		format_data = frappe.db.get_value("Print Format", self.FORMAT_NAME, "format_data")
+		self.assertEqual(frappe.parse_json(format_data).get("page"), {"size": "A5"})
+
+	def test_repair_decodes_converted_print_designer_labels(self):
+		from frappe.patches.v16_0.repair_converted_labels import execute
+
+		doc = self.make_classic_format()
+		fields = [
+			{"label": "In Words :&nbsp;", "fieldname": "first_name"},
+			{"label": "Roles", "fieldname": "roles", "table_columns": [{"label": "R&amp;D"}]},
+		]
+		doc.db_set(
+			{
+				"print_format_builder_beta": 1,
+				"format_data": frappe.as_json({"sections": [{"columns": [{"fields": fields}]}]}),
+			}
+		)
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+
+		execute()
+
+		format_data = frappe.db.get_value("Print Format", self.FORMAT_NAME, "format_data")
+		repaired = frappe.parse_json(format_data)["sections"][0]["columns"][0]["fields"]
+		self.assertEqual(repaired[0]["label"], "In Words")
+		self.assertEqual(repaired[1]["table_columns"][0]["label"], "R&D")
+
+	def test_repair_decodes_labels_in_builder_draft(self):
+		from frappe.patches.v16_0.repair_converted_labels import execute
+
+		doc = self.make_classic_format()
+		fields = [{"label": "In Words :&nbsp;", "fieldname": "first_name"}]
+		format_data = frappe.as_json({"sections": [{"columns": [{"fields": fields}]}]})
+		doc.db_set(
+			{
+				"print_format_builder_beta": 1,
+				"format_data": format_data,
+				"draft_data": frappe.as_json({"format_data": format_data, "margin_top": 25}),
+			}
+		)
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+
+		execute()
+
+		draft = frappe.parse_json(frappe.db.get_value("Print Format", self.FORMAT_NAME, "draft_data"))
+		repaired = frappe.parse_json(draft.format_data)["sections"][0]["columns"][0]["fields"]
+		self.assertEqual(repaired[0]["label"], "In Words")
+		self.assertEqual(draft.margin_top, 25)
+
+	def test_repair_decodes_labels_in_custom_html(self):
+		from frappe.patches.v16_0.repair_converted_labels import execute
+
+		doc = self.make_classic_format()
+		fields = [
+			{
+				"fieldtype": "HTML",
+				"html": '<span style="color: red;">Terms &amp;amp; Conditions :&amp;nbsp;</span> '
+				"{{ doc.get_formatted('first_name') }}"
+				'<th width="50%" style="">R&amp;amp;D</th><p>Tom &amp;amp; Co</p>',
+			}
+		]
+		doc.db_set(
+			{
+				"print_format_builder_beta": 1,
+				"format_data": frappe.as_json({"sections": [{"columns": [{"fields": fields}]}]}),
+			}
+		)
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+
+		execute()
+
+		format_data = frappe.db.get_value("Print Format", self.FORMAT_NAME, "format_data")
+		repaired = frappe.parse_json(format_data)["sections"][0]["columns"][0]["fields"]
 		self.assertEqual(
-			frappe.db.get_value("Print Format", self.FORMAT_NAME, "print_format_builder_beta"), 0
+			repaired[0]["html"],
+			'<span style="color: red;">Terms &amp; Conditions :&nbsp;</span> '
+			"{{ doc.get_formatted('first_name') }}"
+			'<th width="50%" style="">R&amp;D</th><p>Tom &amp;amp; Co</p>',
 		)
 
-	def test_create_custom_format_copies_standard_classic_without_developer_mode(self):
-		from frappe.printing.doctype.print_format.print_format import create_custom_format
+	def test_migration_skips_corrupt_format(self):
+		"""A format with unparseable format_data is skipped, not fatal to the run."""
+		from frappe.printing.doctype.print_format.classic_converter import migrate_all_classic_formats
 
-		source = self.make_classic_format()
-		source.db_set("standard", "Yes", update_modified=False)
-		name = f"_Test From Standard {frappe.generate_hash(length=6)}"
-		with patch.dict(frappe.conf, {"developer_mode": 0}):
-			doc = create_custom_format("User", name, based_on=self.FORMAT_NAME)
-		self.addCleanup(frappe.delete_doc, "Print Format", name, force=True)
+		self.make_classic_format()
+		bad_name = "_Test Corrupt Classic"
+		frappe.delete_doc("Print Format", bad_name, force=True, ignore_missing=True)
+		bad = frappe.get_doc(
+			{
+				"doctype": "Print Format",
+				"name": bad_name,
+				"doc_type": "User",
+				"standard": "No",
+				"format_data": "[]",
+			}
+		).insert()
+		bad.db_set({"print_format_builder": 1, "print_format_builder_beta": 0, "format_data": "{ not json ]"})
+		self.addCleanup(frappe.delete_doc, "Print Format", bad_name, force=True)
 
-		self.assertEqual(doc.standard, "No")
-		self.assertEqual(doc.print_format_builder_beta, 1)
-		self.assertEqual(frappe.parse_json(doc.format_data), self.EXPECTED_BETA_LAYOUT)
-		source = frappe.get_doc("Print Format", self.FORMAT_NAME)
-		self.assertEqual(source.standard, "Yes")
-		self.assertEqual(source.print_format_builder, 1)
-		self.assertEqual(source.print_format_builder_beta, 0)
-		self.assertEqual(frappe.parse_json(source.format_data), self.CLASSIC_FORMAT_DATA)
-		self.assertFalse(source.classic_format_data)
+		report = migrate_all_classic_formats()
 
-	def test_classic_create_refused(self):
-		from frappe.printing.doctype.print_format.print_format import create_custom_format
+		self.assertIn(self.FORMAT_NAME, report)
+		self.assertNotIn(bad_name, report)
 
-		name = f"_Test Refused Classic {frappe.generate_hash(length=6)}"
-		self.assertRaises(frappe.ValidationError, create_custom_format, "User", name, "Standard", False)
-		self.assertFalse(frappe.db.exists("Print Format", name))
 
-		doc = create_custom_format("User", name)
-		self.addCleanup(frappe.delete_doc, "Print Format", name, force=True)
-		self.assertEqual(doc.print_format_builder_beta, 1)
-		self.assertEqual(doc.pdf_generator, "chrome")
+class TestPrintDesignerConverter(IntegrationTestCase):
+	def test_print_designer_barcode_built_from_fields_keeps_its_value(self):
+		from frappe.printing.doctype.print_format.print_designer_converter import (
+			convert_print_designer_format,
+		)
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		barcode = {"type": "barcode", "barcodeFormat": "code128", "value": "{{ doc.title }}-{{ doc.name }}"}
+		doc = frappe.get_doc(
+			{
+				"doctype": "Print Format",
+				"doc_type": "Note",
+				"print_designer_body": frappe.as_json([{"childrens": [barcode]}]),
+			}
+		)
+
+		layout, _notes = convert_print_designer_format(doc)
+
+		self.assertEqual(layout["sections"][0]["columns"][0]["fields"][0]["barcode_value"], "{title}-{name}")
+
+	def test_print_designer_barcode_keeps_its_type(self):
+		from frappe.printing.doctype.print_format.print_designer_converter import (
+			convert_print_designer_format,
+		)
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		barcodes = [
+			{"type": "barcode", "barcodeFormat": "code39", "value": "{{ doc.name }}"},
+			{"type": "barcode", "barcodeFormat": "ean13", "value": "4006381333931", "startX": 200},
+			{"type": "barcode", "barcodeFormat": "issn", "value": "4006381333931", "startX": 400},
+		]
+		doc = frappe.get_doc(
+			{
+				"doctype": "Print Format",
+				"doc_type": "Note",
+				"print_designer_body": frappe.as_json([{"childrens": barcodes}]),
+			}
+		)
+
+		layout, notes = convert_print_designer_format(doc)
+
+		columns = layout["sections"][0]["columns"]
+		self.assertEqual([c["fields"][0]["barcode_format"] for c in columns], ["CODE39", "EAN13", "CODE128"])
+		self.assertIn("The ISSN barcode type was changed to CODE128.", notes)
+
+	def test_print_designer_linked_image_prints_the_linked_document_image(self):
+		from frappe.printing.doctype.print_format.print_designer_converter import (
+			convert_print_designer_format,
+		)
+
+		user_image = frappe.db.get_value("User", "Administrator", "user_image")
+		frappe.db.set_value("User", "Administrator", "user_image", "/files/admin.png")
+		self.addCleanup(frappe.db.set_value, "User", "Administrator", "user_image", user_image)
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		image = {
+			"type": "image",
+			"isDynamic": True,
+			"image": {"doctype": "User", "fieldname": "user_image", "parentField": "allocated_to"},
+		}
+		doc = frappe.get_doc(
+			{
+				"doctype": "Print Format",
+				"doc_type": "ToDo",
+				"print_designer_body": frappe.as_json([{"childrens": [image]}]),
+			}
+		)
+
+		layout, _notes = convert_print_designer_format(doc)
+
+		html = layout["sections"][0]["columns"][0]["fields"][0]["html"]
+		todo = frappe.get_doc({"doctype": "ToDo", "allocated_to": "Administrator"})
+		self.assertIn("/files/admin.png", frappe.render_template(html, {"doc": todo}))
+
+	def test_print_designer_barcode_beside_text_prints_an_image(self):
+		from frappe.printing.doctype.print_format.print_designer_converter import (
+			convert_print_designer_format,
+		)
+		from frappe.utils.print_format_generator import get_barcode
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		box = {
+			"type": "rectangle",
+			"childrens": [
+				{"type": "text", "content": "Shelf"},
+				{"type": "barcode", "barcodeFormat": "code128", "value": "{{ doc.title }}"},
+			],
+		}
+		doc = frappe.get_doc(
+			{
+				"doctype": "Print Format",
+				"doc_type": "Note",
+				"print_designer_body": frappe.as_json([{"childrens": [box]}]),
+			}
+		)
+
+		layout, _notes = convert_print_designer_format(doc)
+
+		html = layout["sections"][0]["columns"][0]["fields"][0]["html"]
+		note = frappe.get_doc({"doctype": "Note", "title": "_Test Note"})
+		self.assertIn(
+			"data:image/svg+xml", frappe.render_template(html, {"doc": note, "get_barcode": get_barcode})
+		)
 
 
 class TestPrintFormatChildTableVisibility(IntegrationTestCase):
@@ -1017,6 +1151,11 @@ class TestPrintFormatChildTableVisibility(IntegrationTestCase):
 		from frappe.utils.print_format_generator import get_html
 
 		frappe.delete_doc("Print Format", self.FORMAT_NAME, force=True, ignore_missing=True)
+		format_data = {
+			"sections": [{"label": "", "columns": [{"label": "", "fields": [df]}]}],
+			"header": {"columns": []},
+			"footer": {"columns": []},
+		}
 		doc = frappe.get_doc(
 			{
 				"doctype": "Print Format",
@@ -1024,7 +1163,7 @@ class TestPrintFormatChildTableVisibility(IntegrationTestCase):
 				"doc_type": "Contact",
 				"standard": "No",
 				"print_format_builder_beta": 1,
-				"format_data": frappe.as_json(beta_layout(df)),
+				"format_data": frappe.as_json(format_data),
 			}
 		)
 		if skip_validation:
@@ -1081,6 +1220,9 @@ class TestPrintFormatChildTableVisibility(IntegrationTestCase):
 		self.assertIn("secondary@example.com", html)
 
 	def test_column_emptiness_respects_row_condition(self):
+		# Keep only the non-primary row; is_primary is 0 in that row, so the column has
+		# no value in the rendered rows and must be dropped — even though the filtered-out
+		# primary row had a 1.
 		html = self.render(self.table_field(row_condition="not row.is_primary"))
 		self.assertIn("secondary@example.com", html)
 		self.assertNotIn("primary@example.com", html)
@@ -1128,6 +1270,7 @@ class TestPrintFormatDraft(IntegrationTestCase):
 		return frappe.db.get_value("Print Format", self.pf.name, list(fields), as_dict=True)
 
 	def stamp(self):
+		"""The format's current `modified` — every draft endpoint requires it."""
 		return frappe.db.get_value("Print Format", self.pf.name, "modified")
 
 	def test_draft_does_not_change_what_prints(self):
@@ -1182,6 +1325,28 @@ class TestPrintFormatDraft(IntegrationTestCase):
 		delete_version(self.pf.name, versions[0]["name"])
 		self.assertEqual([v["type"] for v in get_versions(self.pf.name)], ["Save & Apply"])
 
+	def test_published_stamp_moves_on_apply_only(self):
+		from frappe.printing.doctype.print_format.print_format import (
+			apply_draft,
+			delete_version,
+			discard_draft,
+			get_versions,
+			save_draft,
+		)
+
+		save_draft(self.pf.name, {"margin_top": 25}, self.stamp())
+		apply_draft(self.pf.name, self.stamp())
+		published = self.live("published_on", "published_by", "modified")
+		self.assertEqual(published.published_on, published.modified)
+		self.assertEqual(published.published_by, frappe.session.user)
+
+		save_draft(self.pf.name, {"margin_top": 40}, self.stamp())
+		delete_version(self.pf.name, get_versions(self.pf.name)[0]["name"])
+		discard_draft(self.pf.name, self.stamp())
+		live = self.live("published_on", "modified")
+		self.assertEqual(live.published_on, published.published_on)
+		self.assertGreater(live.modified, live.published_on)
+
 	def test_draft_ignores_fields_outside_the_whitelist(self):
 		from frappe.printing.doctype.print_format.print_format import apply_draft, save_draft
 
@@ -1203,6 +1368,7 @@ class TestPrintFormatDraft(IntegrationTestCase):
 		self.assertEqual(self.live("css").css, ".print-format p { margin: 0; }")
 
 	def test_a_stale_write_cannot_clobber_a_newer_draft(self):
+		"""db_set skips the timestamp check save() runs, so the endpoints do it."""
 		from frappe.printing.doctype.print_format.print_format import (
 			apply_draft,
 			discard_draft,
@@ -1221,320 +1387,3 @@ class TestPrintFormatDraft(IntegrationTestCase):
 				call()
 
 		self.assertEqual(frappe.parse_json(self.live("draft_data").draft_data)["margin_top"], 20)
-
-
-class TestWeasyPrintEngine(IntegrationTestCase):
-	"""WeasyPrint stays as a deprecated, explicitly stored renderer for existing beta formats."""
-
-	def make_beta(self, stored=None, **kwargs):
-		doc = frappe.get_doc(
-			{
-				"doctype": "Print Format",
-				"name": f"_Test WP {frappe.generate_hash(length=6)}",
-				"doc_type": "User",
-				"print_format_builder_beta": 1,
-				"format_data": frappe.as_json(
-					beta_layout(
-						{"label": "First Name", "fieldname": "first_name", "fieldtype": "Data"},
-						header="<p>WP-HEADER {{ doc.name }}</p>",
-					)
-				),
-				**kwargs,
-			}
-		).insert()
-		self.addCleanup(frappe.delete_doc, "Print Format", doc.name, force=True)
-		if stored and stored != doc.pdf_generator:
-			doc.db_set("pdf_generator", stored, update_modified=False)
-			doc.reload()
-		return doc
-
-	def test_new_format_cannot_pick_weasyprint(self):
-		with self.assertRaises(frappe.ValidationError):
-			self.make_beta(pdf_generator="WeasyPrint")
-
-	def test_before_save_keeps_weasyprint(self):
-		doc = self.make_beta("WeasyPrint")
-		self.assertEqual(doc.pdf_generator, "WeasyPrint")
-		doc.before_save()
-		self.assertEqual(doc.pdf_generator, "WeasyPrint")
-
-		doc.pdf_generator = "wkhtmltopdf"
-		doc.before_save()
-		self.assertEqual(doc.pdf_generator, "chrome")
-
-	def test_existing_weasyprint_format_keeps_it_on_save(self):
-		doc = self.make_beta("WeasyPrint")
-		doc.margin_top = 12
-		doc.save()
-		self.assertEqual(frappe.db.get_value("Print Format", doc.name, "pdf_generator"), "WeasyPrint")
-
-	def test_resolve_pdf_generator(self):
-		from frappe.utils.print_utils import resolve_pdf_generator
-
-		self.assertEqual(resolve_pdf_generator(self.make_beta("WeasyPrint")), "WeasyPrint")
-		self.assertEqual(resolve_pdf_generator(self.make_beta("Typst")), "Typst")
-		self.assertEqual(resolve_pdf_generator(self.make_beta(), "wkhtmltopdf"), "chrome")
-		self.assertEqual(
-			resolve_pdf_generator(None), frappe.db.get_single_value("Print Settings", "pdf_generator")
-		)
-		self.assertEqual(resolve_pdf_generator(None, "chrome"), "chrome")
-		self.assertEqual(resolve_pdf_generator(frappe._dict(pdf_generator="chrome")), "chrome")
-		self.assertEqual(
-			resolve_pdf_generator(frappe._dict(pdf_generator="chrome"), "wkhtmltopdf"), "wkhtmltopdf"
-		)
-
-	def patch_legacy_render(self):
-		from frappe.utils import weasyprint_legacy
-
-		return patch.object(
-			weasyprint_legacy.PrintFormatGenerator, "render_pdf", autospec=True, return_value=b"%PDF-probe"
-		)
-
-	def test_weasyprint_hook(self):
-		from frappe.utils import weasyprint_legacy
-		from frappe.utils.weasyprint import get_weasyprint_pdf
-
-		doc = self.make_beta("WeasyPrint")
-		self.assertIsNone(get_weasyprint_pdf(doc.name, None, {}, None, pdf_generator="chrome"))
-
-		frappe.local.form_dict = frappe._dict()
-		pdf = frappe.get_print("User", "Administrator", print_format=doc.name, as_pdf=True, no_letterhead=1)
-		self.assertTrue(pdf.startswith(b"%PDF"))
-
-		with self.patch_legacy_render() as render:
-			frappe.local.form_dict = frappe._dict()
-			frappe.get_print("User", "Administrator", print_format=doc.name, as_pdf=True, no_letterhead=1)
-		generator = render.call_args.args[0]
-		self.assertIsInstance(generator, weasyprint_legacy.PrintFormatGenerator)
-		self.assertEqual(generator.print_format.name, doc.name)
-		header, footer = generator.get_header_footer_html()
-		self.assertIn("<header>", header)
-		self.assertIn("WP-HEADER Administrator", header)
-		self.assertIsNone(footer)
-		html = generator.get_html_preview()
-		self.assertIn("WP-HEADER Administrator", html)
-		self.assertIn('<div class="section-columns row">', html)
-		self.assertNotIn("print-format-doc", html)
-
-	def test_legacy_html_paths_match_v16(self):
-		from frappe.utils.weasyprint import get_html
-		from frappe.www.printpreview import get_context as preview_context
-		from frappe.www.printview import get_context, get_html_and_style, trigger_print_script
-
-		doc = self.make_beta("WeasyPrint")
-		expected = get_html("User", "Administrator", doc.name)
-		self.assertIn("WP-HEADER Administrator", expected)
-
-		frappe.local.form_dict = frappe._dict(doctype="User", name="Administrator", format=doc.name)
-		context = get_context(frappe._dict())
-		self.assertEqual(context["body"], expected + trigger_print_script)
-		self.assertFalse(context["standalone"])
-		self.assertTrue(context["print_style"])
-
-		frappe.local.form_dict = frappe._dict()
-		out = get_html_and_style(doc="User", name="Administrator", print_format=doc.name)
-		self.assertEqual(out["html"], expected)
-
-		frappe.local.form_dict = frappe._dict(doctype="User", name="Administrator", print_format=doc.name)
-		context = frappe._dict()
-		preview_context(context)
-		self.assertEqual(context.body, expected)
-
-	def test_legacy_unwraps_zone_header(self):
-		from frappe.utils.print_format_generator import zone_from_html
-		from frappe.utils.weasyprint import get_html
-
-		doc = self.make_beta("WeasyPrint")
-		layout = frappe.parse_json(doc.format_data)
-		self.assertIsInstance(layout["header"], str)
-		expected = get_html("User", "Administrator", doc.name)
-
-		layout["header"] = zone_from_html(layout["header"])
-		layout["footer"] = {"columns": []}
-		doc.db_set("format_data", frappe.as_json(layout), update_modified=False)
-		frappe.clear_document_cache("Print Format", doc.name)
-		self.assertEqual(get_html("User", "Administrator", doc.name), expected)
-
-		layout["header"]["columns"][0]["fields"].append(
-			{"label": "Email", "fieldname": "email", "fieldtype": "Data"}
-		)
-		doc.db_set("format_data", frappe.as_json(layout), update_modified=False)
-		frappe.clear_document_cache("Print Format", doc.name)
-		html = get_html("User", "Administrator", doc.name)
-		self.assertIn("WP-HEADER Administrator", html)
-		self.assertIn("admin@example.com", html)
-		self.assertNotIn("{% raw %}", html)
-
-	def test_chrome_format_does_not_use_legacy(self):
-		from frappe.printing.doctype.print_format.classic_converter import uses_legacy_weasyprint
-		from frappe.www.printview import get_html_and_style
-
-		doc = self.make_beta()
-		self.assertEqual(doc.pdf_generator, "chrome")
-		self.assertFalse(uses_legacy_weasyprint(doc))
-		frappe.local.form_dict = frappe._dict()
-		with patch("frappe.utils.weasyprint.legacy_generator") as legacy:
-			html = frappe.get_print("User", "Administrator", print_format=doc.name, no_letterhead=1)
-			out = get_html_and_style(doc="User", name="Administrator", print_format=doc.name)
-		legacy.assert_not_called()
-		self.assertIn("print-format-doc", html)
-		self.assertIn("print-format-doc", out["html"])
-
-	def test_attach_print_weasyprint_from_background_job(self):
-		doc = self.make_beta("WeasyPrint")
-		frappe.local.form_dict = frappe._dict()
-		with (
-			self.change_settings("Print Settings", send_print_as_pdf=1),
-			self.patch_legacy_render() as render,
-			patch("frappe.utils.pdf.get_pdf") as wkhtmltopdf,
-		):
-			out = frappe.attach_print("User", "Administrator", print_format=doc.name)
-		self.assertEqual(out["fcontent"], b"%PDF-probe")
-		self.assertEqual(render.call_args.args[0].print_format.name, doc.name)
-		wkhtmltopdf.assert_not_called()
-		self.assertFalse(frappe.form_dict.get("doctype"))
-
-	def test_download_multi_pdf_with_password_keeps_pages(self):
-		from io import BytesIO
-
-		from pypdf import PdfReader
-
-		from frappe.utils.print_format import download_multi_pdf
-
-		doc = self.make_beta("WeasyPrint")
-		frappe.local.form_dict = frappe._dict()
-		download_multi_pdf(
-			"User",
-			frappe.as_json(["Administrator"]),
-			format=doc.name,
-			no_letterhead=True,
-			options=frappe.as_json({"password": "secret"}),
-		)
-		pdf = frappe.local.response.filecontent
-		self.assertTrue(pdf.startswith(b"%PDF"))
-		reader = PdfReader(BytesIO(pdf))
-		self.assertTrue(reader.is_encrypted)
-		self.assertTrue(reader.decrypt("secret"))
-		self.assertEqual(len(reader.pages), 1)
-
-	def test_get_print_context_is_cleaned_up(self):
-		from frappe.utils.print_format_generator import get_print_context
-
-		doc = self.make_beta("WeasyPrint")
-		frappe.local.form_dict = frappe._dict()
-		with self.patch_legacy_render():
-			frappe.get_print("User", "Administrator", print_format=doc.name, as_pdf=True, no_letterhead=1)
-		self.assertIsNone(get_print_context())
-
-	def test_legacy_blockers(self):
-		from frappe.utils.weasyprint_legacy import legacy_blockers
-
-		doc = self.make_beta("WeasyPrint")
-		self.assertEqual(legacy_blockers(doc, frappe.parse_json(doc.format_data)), [])
-		layout = beta_layout(
-			{
-				"label": "First Name",
-				"fieldname": "first_name",
-				"fieldtype": "Data",
-				"custom_style": "color: red",
-			},
-			{"fieldname": "note", "fieldtype": "Static Text", "text": "Hi", "custom": 1},
-			{
-				"label": "Roles",
-				"fieldname": "roles",
-				"fieldtype": "Table",
-				"table_header_bg": "#eee",
-				"table_columns": [{"fieldname": "role", "column_condition": "doc.name"}],
-			},
-		)
-		layout["sections"][0]["background"] = "#fafafa"
-		blockers = legacy_blockers(doc, layout)
-		for reason in (
-			"Static Text block",
-			"Table styling",
-			"Table column conditions",
-			"Section background, padding, radius or custom CSS",
-			"Custom CSS on fields: First Name",
-		):
-			self.assertIn(reason, blockers)
-		self.assertIn("Custom HTML format", legacy_blockers(frappe._dict(custom_format=1), layout))
-
-	def test_weasyprint_rejects_new_blocks(self):
-		doc = self.make_beta("WeasyPrint")
-		doc.format_data = frappe.as_json(
-			beta_layout({"fieldname": "note", "fieldtype": "Static Text", "text": "Hi", "custom": 1})
-		)
-		with self.assertRaises(frappe.ValidationError) as cm:
-			doc.save()
-		self.assertIn("Static Text block", str(cm.exception))
-
-		doc.reload()
-		doc.pdf_generator = "chrome"
-		doc.format_data = frappe.as_json(
-			beta_layout({"fieldname": "note", "fieldtype": "Static Text", "text": "Hi", "custom": 1})
-		)
-		doc.save()
-		self.assertEqual(doc.pdf_generator, "chrome")
-
-	def test_weasyprint_keeps_unchanged_layout_with_blockers(self):
-		doc = self.make_beta("WeasyPrint")
-		doc.db_set(
-			"format_data",
-			frappe.as_json(
-				beta_layout({"fieldname": "note", "fieldtype": "Static Text", "text": "Hi", "custom": 1})
-			),
-			update_modified=False,
-		)
-		doc.reload()
-		doc.margin_top = 12
-		doc.save()
-		self.assertEqual(frappe.db.get_value("Print Format", doc.name, "pdf_generator"), "WeasyPrint")
-
-	def test_download_pdf_accepts_every_renderer(self):
-		from frappe.utils.print_format import download_pdf
-
-		for generator in ("Typst", "WeasyPrint", "chrome"):
-			with patch("frappe.get_print", return_value=b"%PDF") as get_print:
-				frappe.call(download_pdf, doctype="User", name="Administrator", pdf_generator=generator)
-			self.assertEqual(get_print.call_args.kwargs["pdf_generator"], generator)
-
-
-class TestPrintFormatPicker(IntegrationTestCase):
-	"""The print view lists formats whose print_format_for was never set."""
-
-	PRINT_PAGE_FILTERS: ClassVar = {"doc_type": "User", "print_format_for": ["in", ["DocType", ""]]}
-
-	def make_unset(self):
-		doc = frappe.get_doc(
-			{
-				"doctype": "Print Format",
-				"name": f"_Test Unset For {frappe.generate_hash(length=6)}",
-				"doc_type": "User",
-				"print_format_builder_beta": 1,
-				"format_data": frappe.as_json(beta_layout()),
-			}
-		).insert()
-		self.addCleanup(frappe.delete_doc, "Print Format", doc.name, force=True)
-		doc.db_set("print_format_for", None, update_modified=False)
-		self.assertIsNone(frappe.db.get_value("Print Format", doc.name, "print_format_for"))
-		return doc
-
-	def test_null_print_format_for_is_listed(self):
-		doc = self.make_unset()
-		self.assertIn(doc.name, frappe.get_all("Print Format", filters=self.PRINT_PAGE_FILTERS, pluck="name"))
-		self.assertNotIn(
-			doc.name,
-			frappe.get_all(
-				"Print Format", filters={"doc_type": "User", "print_format_for": "DocType"}, pluck="name"
-			),
-		)
-
-	def test_patch_sets_doctype(self):
-		from frappe.patches.v16_0.set_print_format_for_doctype import execute
-
-		doc = self.make_unset()
-		modified = frappe.db.get_value("Print Format", doc.name, "modified")
-		execute()
-		execute()
-		self.assertEqual(frappe.db.get_value("Print Format", doc.name, "print_format_for"), "DocType")
-		self.assertEqual(frappe.db.get_value("Print Format", doc.name, "modified"), modified)

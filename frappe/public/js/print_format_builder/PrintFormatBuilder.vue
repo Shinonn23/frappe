@@ -16,6 +16,9 @@
 						:model-value="$store.preview_doc_name.value || ''"
 						@update:model-value="(name) => $store.load_preview_doc(name || null)"
 					/>
+					<span v-if="no_records" class="canvas-toolbar-hint">
+						{{ __("No records to preview yet") }}
+					</span>
 				</div>
 				<div class="canvas-toolbar-right">
 					<button
@@ -57,10 +60,14 @@
 				<span v-html="frappe.utils.icon('rotate-ccw-clock', 'sm')"></span>
 				<span>
 					{{
-						__("Viewing {0} ({1}). Editing is off.", [
-							$store.versions.viewing.value.label,
-							$store.versions.viewing.value.when,
-						])
+						$store.versions.viewing.value.when
+							? __("Viewing {0} ({1}). Editing is off.", [
+									$store.versions.viewing.value.label,
+									$store.versions.viewing.value.when,
+							  ])
+							: __("Viewing {0}. Editing is off.", [
+									$store.versions.viewing.value.label,
+							  ])
 					}}
 				</span>
 				<button
@@ -126,6 +133,7 @@ const ZOOM_KEY = "pfb_canvas_zoom";
 const ZOOM_LEVELS = [50, 60, 70, 80, 90, 100, 125, 150];
 
 let show_preview = ref(false);
+let no_records = ref(false);
 let canvas_zoom = ref(nearest_zoom(parseInt(localStorage.getItem(ZOOM_KEY)) || 100));
 let canvas_ref = ref(null);
 let zoom_ref = ref(null);
@@ -212,21 +220,15 @@ async function open_print_settings() {
 		fields: fields.map((df) => ({ ...df, default: doc[df.fieldname] })),
 		primary_action_label: __("Save"),
 		primary_action: (values) => {
-			frappe
-				.call("frappe.client.set_value", {
-					doctype: SETTINGS_DOCTYPE,
-					name: SETTINGS_DOCTYPE,
-					fieldname: values,
-				})
-				.then(() => {
-					Object.assign(doc, values);
-					print_settings_rev.value++;
-					dialog.hide();
-					frappe.show_alert({
-						message: __("Print Settings updated"),
-						indicator: "green",
-					});
+			frappe.db.set_value(SETTINGS_DOCTYPE, SETTINGS_DOCTYPE, values).then(() => {
+				Object.assign(doc, values);
+				print_settings_rev.value++;
+				dialog.hide();
+				frappe.show_alert({
+					message: __("Print Settings updated"),
+					indicator: "green",
 				});
+			});
 		},
 	});
 	dialog.show();
@@ -564,6 +566,7 @@ function pick_initial_doc() {
 	const st = $store;
 	const meta = st.meta.value;
 	if (!frappe.perm.has_perm(meta?.name, 0, "read")) {
+		no_records.value = true;
 		frappe.show_alert({
 			message: __("You cannot read {0} documents, so there is nothing to preview", [
 				__(meta?.name),
@@ -581,7 +584,9 @@ function pick_initial_doc() {
 				fields: ["name"],
 				order_by: "creation desc",
 			})
-			.then((rows) => rows?.length && st.load_preview_doc(rows[0].name));
+			.then((rows) =>
+				rows?.length ? st.load_preview_doc(rows[0].name) : (no_records.value = true)
+			);
 	if (!saved) return auto_select();
 	frappe.db
 		.get_value(meta?.name, saved, ["name", "docstatus"])
@@ -684,6 +689,12 @@ defineExpose({ toggle_preview, toggle_history, open_print_settings, show_preview
 	height: 28px;
 	padding: 2px 8px;
 	border-radius: var(--radius);
+}
+
+.canvas-toolbar-hint {
+	font-size: var(--text-sm);
+	color: var(--text-muted);
+	white-space: nowrap;
 }
 
 .canvas-toolbar-right {

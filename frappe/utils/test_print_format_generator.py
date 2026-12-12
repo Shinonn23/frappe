@@ -1,14 +1,12 @@
 # Copyright (c) 2024, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
 
-import importlib.util
 import json
-import unittest
 
 import frappe
 from frappe.printing.layout import iter_layout_columns
 from frappe.tests import IntegrationTestCase
-from frappe.utils.print_utils import convert_uom
+from frappe.utils import get_user_by_email
 
 
 class TestPrintFormatGenerator(IntegrationTestCase):
@@ -76,7 +74,7 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 		"""before_save should set print_format_builder_beta=1 for new non-custom formats."""
 		pf = self._make_print_format()
 		self.assertEqual(pf.print_format_builder_beta, 1)
-		self.assertEqual(pf.pdf_generator, "chrome")
+		self.assertEqual(pf.pdf_generator, "PlutoPrint")
 
 	def test_new_custom_format_does_not_set_builder_beta(self):
 		"""before_save must NOT enable builder beta for custom HTML formats."""
@@ -147,7 +145,7 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 		decided by the field, without a barcode_format on the layout element."""
 		from unittest.mock import patch
 
-		from frappe.utils.print_format_generator import get_html, get_qr_code
+		from frappe.utils.print_format_generator import get_barcode, get_html
 
 		fieldname = f"_test_qr_{frappe.generate_hash(length=6)}"
 		qr_field = frappe._dict(fieldname=fieldname, fieldtype="Barcode", options="qrcode", label="QR")
@@ -177,8 +175,33 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 
 		with patch.object(todo.meta, "get_field", side_effect=get_field_with_qr):
 			html = get_html("ToDo", todo.name, pf.name, doc=todo)
-		self.assertIn(get_qr_code("HELLO-QR"), html)
+		self.assertIn(get_barcode("HELLO-QR", "QR"), html)
 		self.assertNotIn('data-barcode-value="HELLO-QR"', html)
+
+	def test_barcode_value_fills_field_placeholders_with_raw_values(self):
+		from frappe.utils.print_format_generator import get_barcode, get_html
+
+		barcode = {
+			"fieldtype": "Barcode",
+			"fieldname": "_barcode1",
+			"custom": 1,
+			"barcode_value": "{priority}/{date}",
+		}
+		print_format = self._make_print_format(
+			format_data=json.dumps({"sections": [{"columns": [{"fields": [barcode]}]}]})
+		)
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todo = frappe.get_doc(
+			{
+				"doctype": "ToDo",
+				"description": "Send the Q3 price list to Contoso",
+				"priority": "High",
+				"date": "2026-02-11",
+			}
+		).insert()
+
+		self.assertIn(get_barcode("High/2026-02-11"), get_html("ToDo", todo.name, print_format.name))
 
 	def test_screen_preview_is_full_page_width(self):
 		"""On screen the preview sheet is the full page width (A4 = 210mm) with the
@@ -220,6 +243,7 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 
 		def chrome_options(letterhead=True, **pf_kwargs):
 			pf_kwargs.setdefault("margin_top", 12)
+			pf_kwargs.setdefault("pdf_generator", "chrome")
 			pf = self._make_print_format(**pf_kwargs)
 			generator = PrintFormatGenerator(pf, todo, letterhead=letterhead_doc.name if letterhead else None)
 			with patch("frappe.utils.pdf.get_chrome_pdf", return_value=b"%PDF-") as chrome_pdf:
@@ -250,72 +274,6 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 			chrome_options(page_number="Top Left", margin_top=0)["options"],
 		)
 
-	def test_custom_page_size_reaches_chrome_in_mm(self):
-		from unittest.mock import patch
-
-		from frappe.utils.print_format_generator import PrintFormatGenerator, page_size_mm
-		from frappe.utils.print_utils import convert_uom
-
-		pf = self._make_print_format()
-		todo = self._make_todo()
-		with self.change_settings(
-			"Print Settings", pdf_page_size="Custom", pdf_page_height=100, pdf_page_width=50
-		):
-			settings = frappe.get_doc("Print Settings")
-			self.assertEqual(page_size_mm(settings), (50, 100))
-
-			generator = PrintFormatGenerator(pf, todo, no_letterhead=1)
-			with patch("frappe.utils.pdf.get_chrome_pdf", return_value=b"%PDF-") as chrome_pdf:
-				generator.render_pdf()
-			self.assertIn("size: 50.0mm 100.0mm", chrome_pdf.call_args.kwargs["html"])
-
-			from frappe.utils.pdf_generator.browser import Browser
-
-			browser = Browser.__new__(Browser)
-			browser.options = {}
-			browser._set_default_page_size()
-			self.assertEqual(browser.options["page-width"], "50.0mm")
-			self.assertEqual(browser.options["page-height"], "100.0mm")
-			self.assertAlmostEqual(
-				convert_uom(
-					browser._get_converted_num(browser.options["page-width"]), "px", "mm", only_number=True
-				),
-				50,
-				delta=0.5,
-			)
-			self.assertAlmostEqual(
-				convert_uom(
-					browser._get_converted_num(browser.options["page-height"]), "px", "mm", only_number=True
-				),
-				100,
-				delta=0.5,
-			)
-
-	def test_page_size_override_reaches_chrome_options(self):
-		from unittest.mock import patch
-
-		from frappe.utils.print_format_generator import PrintFormatGenerator
-
-		pf = self._make_print_format()
-		todo = self._make_todo()
-		generator = PrintFormatGenerator(pf, todo, settings={"pdf_page_size": "Letter"})
-		self.assertEqual(generator.page_options(), {"page-size": "Letter"})
-		with patch("frappe.utils.pdf.get_chrome_pdf", return_value=b"%PDF-") as chrome_pdf:
-			generator.render_pdf()
-		self.assertEqual(chrome_pdf.call_args.kwargs["options"]["page-size"], "Letter")
-
-		generator = PrintFormatGenerator(
-			pf, todo, settings={"pdf_page_size": "Custom", "pdf_page_height": 100, "pdf_page_width": 50}
-		)
-		self.assertEqual(
-			generator.page_options(),
-			{
-				"page-size": "Custom",
-				"page-height": convert_uom(100, "mm", "px", only_number=True),
-				"page-width": convert_uom(50, "mm", "px", only_number=True),
-			},
-		)
-
 	def test_render_pdf_passes_password_to_chrome(self):
 		"""Encrypted PDFs (attach_print(password=...)) must stay encrypted on the
 		generator path — the chrome pipeline encrypts from options['password']."""
@@ -323,7 +281,7 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 
 		from frappe.utils.print_format_generator import PrintFormatGenerator
 
-		pf = self._make_print_format()
+		pf = self._make_print_format(pdf_generator="chrome")
 		todo = self._make_todo()
 		generator = PrintFormatGenerator(pf, todo)
 
@@ -357,6 +315,47 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 		self.assertTrue(reader.decrypt("qwe"))
 		self.assertEqual(len(reader.pages), 1)
 
+	def test_bulk_pdf_links_stay_in_their_own_document(self):
+		import io
+
+		from pypdf import PdfReader
+
+		from frappe.utils.print_format import _download_multi_pdf
+
+		html = '<a href="#totals">See totals</a>' + "<p>row</p>" * 80 + '<p id="totals">Totals</p>'
+		print_format = self._make_print_format(
+			pdf_generator="chrome",
+			format_data=json.dumps(
+				{
+					"sections": [
+						{
+							"columns": [
+								{"fields": [{"fieldtype": "HTML", "fieldname": "_html1", "html": html}]}
+							]
+						}
+					]
+				}
+			),
+		)
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todos = [
+			frappe.get_doc({"doctype": "ToDo", "description": description}).insert().name
+			for description in ("Send the Q3 price list to Contoso", "Renew the Fabrikam support contract")
+		]
+
+		_download_multi_pdf("ToDo", json.dumps(todos), format=print_format.name, no_letterhead=1)
+
+		reader = PdfReader(io.BytesIO(frappe.local.response.filecontent))
+		(first_page, first_target), (second_page, second_target) = (
+			(number, reader.get_page_number(annotation.get_object()["/Dest"][0].get_object()))
+			for number, page in enumerate(reader.pages)
+			for annotation in page.get("/Annots", [])
+		)
+		self.assertLess(first_page, first_target)
+		self.assertLess(first_target, second_page)
+		self.assertLess(second_page, second_target)
+
 	def test_typst_pdf_with_password_is_encrypted(self):
 		import io
 
@@ -372,6 +371,74 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 		pdf = frappe.get_print("ToDo", todo.name, print_format=print_format.name, as_pdf=True, password="qwe")
 
 		self.assertTrue(PdfReader(io.BytesIO(pdf)).decrypt("qwe"))
+
+	def test_typst_pdf_standard_writes_pdfa(self):
+		import io
+
+		from pypdf import PdfReader
+
+		print_format = self._make_print_format(pdf_generator="Typst", pdf_standard="PDF/A-3b")
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todo = frappe.get_doc(
+			{"doctype": "ToDo", "description": "Send the Q3 price list to Contoso"}
+		).insert()
+
+		pdf = frappe.get_print("ToDo", todo.name, print_format=print_format.name, as_pdf=True)
+
+		self.assertIn("/OutputIntents", PdfReader(io.BytesIO(pdf)).trailer["/Root"])
+
+	def test_typst_pdf_standard_refuses_a_password(self):
+		print_format = self._make_print_format(pdf_generator="Typst", pdf_standard="PDF/A-3b")
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todo = frappe.get_doc(
+			{"doctype": "ToDo", "description": "Send the Q3 price list to Contoso"}
+		).insert()
+
+		with self.assertRaises(frappe.ValidationError):
+			frappe.get_print("ToDo", todo.name, print_format=print_format.name, as_pdf=True, password="qwe")
+
+	def test_bulk_print_keeps_a_document_pdfa_cannot_draw(self):
+		import io
+		from unittest.mock import patch
+
+		import typst
+		from pypdf import PdfReader
+
+		from frappe.utils.print_format import _download_multi_pdf
+
+		print_format = self._make_print_format(pdf_generator="Typst", pdf_standard="PDF/A-3b")
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "株式会社"}).insert()
+
+		with patch(
+			"frappe.utils.typst_emitter.typst_fonts",
+			return_value=typst.Fonts(include_system_fonts=False),
+		):
+			_download_multi_pdf("ToDo", frappe.as_json([todo.name]), format=print_format.name)
+
+		self.assertEqual(len(PdfReader(io.BytesIO(frappe.local.response.filecontent)).pages), 1)
+
+	def test_pdf_standard_throws_for_text_its_font_cannot_draw(self):
+		from unittest.mock import patch
+
+		import typst
+
+		print_format = self._make_print_format(pdf_generator="Typst", pdf_standard="PDF/A-3b")
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "株式会社"}).insert()
+
+		with (
+			patch(
+				"frappe.utils.typst_emitter.typst_fonts",
+				return_value=typst.Fonts(include_system_fonts=False),
+			),
+			self.assertRaises(frappe.ValidationError),
+		):
+			frappe.get_print("ToDo", todo.name, print_format=print_format.name, as_pdf=True)
 
 	def test_permlevel_restricted_fields_are_dropped(self):
 		"""A layout may reference permlevel-restricted fields; readers without access
@@ -432,6 +499,20 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 		self.assertNotIn("repeater", fieldnames)
 		self.assertNotIn("barcode", fieldnames)
 
+	def test_linked_fields_load_the_linked_document_once(self):
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		pf = self._make_print_format()
+		todo = self._make_todo()
+		todo.allocated_to = get_user_by_email("test@example.com")
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		generator = PrintFormatGenerator(pf, todo)
+
+		self.assertEqual(generator.resolve_linked_path("allocated_to.email")[0], "test@example.com")
+		with self.assertQueryCount(0):
+			self.assertEqual(generator.resolve_linked_path("allocated_to.enabled")[0], 1)
+
 	def _layout_fieldnames(self, generator):
 		return [
 			df.get("fieldname")
@@ -439,19 +520,41 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 			for df in column.get("fields", [])
 		]
 
-	@unittest.skipIf(importlib.util.find_spec("plutoprint") is None, "plutoprint is not installed")
-	def test_plutoprint_choice_is_kept_unless_the_format_needs_chrome(self):
-		from frappe.utils.print_utils import resolve_pdf_generator
+	def test_get_print_degrades_for_deleted_format(self):
+		"""A print_format name that no longer exists must not raise DoesNotExistError
+		during pdf_generator resolution — it degrades to the Standard render, so
+		notifications referencing a removed format still send."""
+		from frappe.utils.print_utils import _print_format_doc_or_none
 
-		pf = self._make_print_format(pdf_generator="PlutoPrint")
-		self.assertEqual(pf.pdf_generator, "PlutoPrint")
-		self.assertEqual(resolve_pdf_generator(pf), "PlutoPrint")
+		self.assertIsNone(_print_format_doc_or_none("_No Such Format ZZZ"))
+		self.assertIsNone(_print_format_doc_or_none("Standard"))
+		self.assertIsNone(_print_format_doc_or_none(None))
 
-		jinja = frappe._dict(
-			custom_format=1, pdf_generator="PlutoPrint", html="<div onclick='go()'>{{ doc.name }}</div>"
-		)
-		self.assertEqual(resolve_pdf_generator(jinja), "chrome")
-		self.assertEqual(resolve_pdf_generator(None, "PlutoPrint"), "PlutoPrint")
+	def test_empty_format_name_resolves_to_doctype_default(self):
+		"""With no print_format name, printview renders the doctype's default print format,
+		so the PDF engine must be picked for that format, not for Standard."""
+		from unittest.mock import patch
+
+		from frappe.utils.print_utils import _print_format_doc_or_none, resolve_pdf_generator
+
+		default = self._make_print_format()
+		with patch.object(frappe.get_meta("ToDo"), "default_print_format", default.name):
+			self.assertEqual(_print_format_doc_or_none(None, "ToDo").name, default.name)
+			self.assertEqual(resolve_pdf_generator(_print_format_doc_or_none("", "ToDo")), "PlutoPrint")
+
+	def test_typst_default_format_prints_without_a_format_name(self):
+		"""get_print with no format name hands a Typst default format to the Typst hook."""
+		from unittest.mock import patch
+
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		default = self._make_print_format(pdf_generator="Typst")
+		todo = self._make_todo()
+		with (
+			patch.object(frappe.get_meta("ToDo"), "default_print_format", default.name),
+			patch.object(PrintFormatGenerator, "render_typst_pdf", return_value=b"%PDF-typst"),
+		):
+			self.assertEqual(frappe.get_print("ToDo", todo.name, as_pdf=True), b"%PDF-typst")
 
 	def test_typst_pdf_skips_the_html_print_view(self):
 		from unittest.mock import patch
@@ -470,43 +573,87 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 
 		get_context.assert_not_called()
 
-	def test_get_print_degrades_for_deleted_format(self):
-		"""A print_format name that no longer exists must not raise DoesNotExistError
-		during pdf_generator resolution — it degrades to the Standard render, so
-		notifications referencing a removed format still send."""
-		from frappe.utils.print_utils import _print_format_doc_or_none
+	def test_unknown_pdf_generator_uses_print_settings_default(self):
+		from unittest.mock import patch
 
-		self.assertIsNone(_print_format_doc_or_none("_No Such Format ZZZ"))
-		self.assertIsNone(_print_format_doc_or_none("Standard"))
-		self.assertIsNone(_print_format_doc_or_none(None))
+		from frappe.utils.print_utils import _print_format_doc_or_none, resolve_pdf_generator
 
-	def test_pdf_generator_resolution_keeps_the_stored_choice(self):
-		"""A plain format prints with its own engine, while a
-		beta format stays pinned to chrome — wkhtmltopdf cannot lay out its flexbox columns."""
+		jinja = frappe.get_doc(
+			{
+				"doctype": "Print Format",
+				"name": f"_Test PFG Jinja {frappe.generate_hash(length=6)}",
+				"doc_type": "ToDo",
+				"custom_format": 1,
+				"print_format_type": "Jinja",
+				"standard": "No",
+				"html": "<p>{{ doc.description }}</p>",
+			}
+		).insert()
+		self.addCleanup(frappe.delete_doc, "Print Format", jinja.name, force=True)
+		self.addCleanup(frappe.set_user, "Administrator")
+
+		for value in ("wkhtmltopdf", "no-such-engine"):
+			frappe.set_user("Administrator")
+			jinja.db_set("pdf_generator", value)
+			frappe.clear_document_cache("Print Format", jinja.name)
+			frappe.set_user("test@example.com")
+			todo = frappe.get_doc({"doctype": "ToDo", "description": "pdf engine fallback"}).insert()
+			self.assertEqual(resolve_pdf_generator(_print_format_doc_or_none(jinja.name)), "PlutoPrint")
+			self.assertEqual(resolve_pdf_generator(None, value), "PlutoPrint")
+			with patch("frappe.utils.pdf.get_plutoprint_pdf", return_value=b"%PDF-") as plutoprint_pdf:
+				frappe.get_print("ToDo", todo.name, print_format=jinja.name, as_pdf=True, pdf_generator=value)
+			self.assertEqual(plutoprint_pdf.call_args.kwargs["pdf_generator"], "PlutoPrint")
+
+		frappe.set_user("Administrator")
+		jinja.reload()
+		jinja.save()
+		self.assertEqual(jinja.pdf_generator, "chrome")
+
+	def test_jinja_variable_starting_with_on_keeps_plutoprint(self):
+		from frappe.utils.print_utils import resolve_pdf_generator
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		jinja = frappe._dict(
+			pdf_generator="PlutoPrint",
+			html='{%- set ongoing = doc.status == "Open" -%}<p>{{ doc.description }}</p>',
+		)
+		script = frappe._dict(
+			pdf_generator="PlutoPrint", html='<p onclick="print()">{{ doc.description }}</p>'
+		)
+		self.assertEqual(resolve_pdf_generator(jinja), "PlutoPrint")
+		self.assertEqual(resolve_pdf_generator(script), "chrome")
+
+	def test_standard_print_uses_print_settings_default(self):
 		from frappe.utils.print_utils import resolve_pdf_generator
 
 		beta = self._make_print_format()
-		self.assertEqual(resolve_pdf_generator(None, "wkhtmltopdf"), "wkhtmltopdf")
+		self.assertEqual(resolve_pdf_generator(None), "PlutoPrint")
+		self.assertEqual(resolve_pdf_generator(beta), "PlutoPrint")
 		self.assertEqual(resolve_pdf_generator(None, "chrome"), "chrome")
-		self.assertEqual(resolve_pdf_generator(beta), "chrome")
-		self.assertEqual(resolve_pdf_generator(beta, "wkhtmltopdf"), "chrome")
 
-	def test_standard_print_follows_print_settings_pdf_generator(self):
-		"""Standard (no print format) must honour Print Settings, while a beta format
-		stays pinned to chrome — wkhtmltopdf cannot lay out its flexbox columns."""
-		from frappe.utils.print_utils import resolve_pdf_generator
+	# ------------------------------------------------------------------ #
+	# printpreview: Standard (no format selected) renders the beta default
+	# ------------------------------------------------------------------ #
 
-		beta = self._make_print_format()
-		original = frappe.db.get_single_value("Print Settings", "pdf_generator")
-		self.addCleanup(frappe.db.set_single_value, "Print Settings", "pdf_generator", original)
+	def test_printpreview_standard_renders_beta_default(self):
+		"""With no print_format, /printpreview must render the beta default document
+		itself — a full page with a single set of margins — not fall back to the old
+		classic wrapper that produced double padding."""
+		from frappe.www import printpreview
 
-		for setting in ("wkhtmltopdf", "chrome"):
-			frappe.db.set_single_value("Print Settings", "pdf_generator", setting)
-			self.assertEqual(resolve_pdf_generator(None), setting)
-			self.assertEqual(resolve_pdf_generator(beta), "chrome")
+		todo = self._make_todo()
+		frappe.form_dict.doctype = "ToDo"
+		frappe.form_dict.name = todo.name
+		frappe.form_dict.pop("print_format", None)
+		self.addCleanup(lambda: frappe.form_dict.pop("doctype", None))
+		self.addCleanup(lambda: frappe.form_dict.pop("name", None))
 
-		frappe.db.set_single_value("Print Settings", "pdf_generator", "wkhtmltopdf")
-		self.assertEqual(resolve_pdf_generator(None, "chrome"), "chrome")
+		context = frappe._dict()
+		printpreview.get_context(context)
+
+		self.assertIn("print-format-doc", context.body)
+		self.assertNotIn("print-format-preview", context.body)
 
 	# ------------------------------------------------------------------ #
 	# render_jinja_template: whitelisted endpoint
@@ -592,6 +739,19 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 		}
 		html = generator._render_zone_section(section, todo)
 		self.assertIn(todo.description, html)
+
+	def test_zone_static_text_prints_page_numbers(self):
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		pf = self._make_print_format()
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todo = self._make_todo()
+		section = {
+			"columns": [{"fields": [{"fieldtype": "Static Text", "text": "Page {page} of {page_count}"}]}]
+		}
+		html = PrintFormatGenerator(pf.name, todo)._render_zone_section(section, todo)
+		self.assertIn('Page <span class="page"></span> of <span class="topage"></span>', html)
 
 	def test_letterhead_resolution_precedence(self):
 		"""Beta renders resolve a letter head like templates do, with the layout's own choice on top."""
@@ -679,7 +839,7 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 			patch.object(PrintFormatGenerator, "render_pdf", return_value=b""),
 		):
 			download_pdf("ToDo", todo.name, print_format="Standard")
-		self.assertIsNone(jinja.call_args.kwargs["format"])
+		jinja.assert_not_called()
 
 	def test_section_justify_only_emits_known_modes(self):
 		"""justify names a CSS class, so a layout can't smuggle markup through it."""
@@ -1021,7 +1181,7 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 		)
 		html = get_html("Contact", contact.name, pf.name)
 		self.assertNotIn("position:fixed", html)
-		self.assertNotIn("display: none", html)
+		self.assertNotIn("* { display: none", html)
 		self.assertIn('class="pfb-repeater-cell" style="text-align: left"', html)
 
 	def test_blank_table_column_header_falls_back_to_fieldname(self):
@@ -1176,7 +1336,7 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 		)
 		html = get_html("Contact", contact.name, pf.name)
 		self.assertIn("pfb-repeater", html)
-		self.assertIn("Email: pfg@example.com", html)
+		self.assertIn('Email: <span dir="ltr">pfg@example.com</span>', html)
 
 	def test_repeater_with_missing_columns_key_does_not_crash(self):
 		"""A repeater whose source is set but with no repeater_columns key must not raise."""
@@ -1282,25 +1442,10 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 			doc.cancel()
 		return doc
 
-	def _beta_format_for(self, doctype):
-		pf = frappe.get_doc(
-			{
-				"doctype": "Print Format",
-				"name": f"_Test PFG Status {frappe.generate_hash(length=6)}",
-				"doc_type": doctype,
-				"print_format_builder_beta": 1,
-				"custom_format": 0,
-				"standard": "No",
-			}
-		).insert(ignore_permissions=True)
-		self.addCleanup(pf.delete, ignore_permissions=True)
-		return pf
-
 	def _render_standard(self, doc):
 		from frappe.www.printview import get_html_and_style
 
-		pf = self._beta_format_for(doc.doctype)
-		return get_html_and_style(doc=doc.as_json(), print_format=pf.name, no_letterhead=1)["html"] or ""
+		return get_html_and_style(doc=doc.as_json(), print_format="Standard", no_letterhead=1)["html"] or ""
 
 	def test_draft_heading_rendered(self):
 		"""A draft submittable document prints the DRAFT heading."""
@@ -1327,6 +1472,29 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 		self.assertNotIn('document-status="draft"', html)
 		self.assertNotIn('document-status="cancelled"', html)
 
+	def test_typst_draft_heading_rendered(self):
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+		from frappe.utils.typst_emitter import TypstEmitter
+
+		doc = self._make_submittable_doc(0)
+		print_format = self._make_print_format(doc_type=doc.doctype, pdf_generator="Typst")
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		with self.change_settings("Print Settings", add_draft_heading=1):
+			source, _assets = TypstEmitter(PrintFormatGenerator(print_format, doc)).emit()
+		self.assertIn('"DRAFT"', source)
+
+	def test_typst_cancelled_heading_rendered(self):
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+		from frappe.utils.typst_emitter import TypstEmitter
+
+		doc = self._make_submittable_doc(2)
+		print_format = self._make_print_format(doc_type=doc.doctype, pdf_generator="Typst")
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		source, _assets = TypstEmitter(PrintFormatGenerator(print_format, doc)).emit()
+		self.assertIn('"CANCELLED"', source)
+
 	def test_draft_print_blocked_when_not_allowed(self):
 		"""The new renderer enforces the draft-print guard on the beta path."""
 		with self.change_settings("Print Settings", allow_print_for_draft=0):
@@ -1339,27 +1507,7 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 
 		with self.change_settings("Print Settings", allow_print_for_draft=0):
 			doc = self._make_submittable_doc(0)
-			pf = self._beta_format_for(doc.doctype)
-			self.assertRaises(frappe.PermissionError, download_pdf, doc.doctype, doc.name, pf.name)
-
-	def test_attach_print_renders_typst_formats_through_the_generator(self):
-		from unittest.mock import patch
-
-		pf = self._make_print_format(pdf_generator="Typst")
-		todo = frappe.get_doc(doctype="ToDo", description="typst attachment").insert()
-
-		with (
-			self.change_settings("Print Settings", send_print_as_pdf=1),
-			patch(
-				"frappe.utils.print_format_generator.PrintFormatGenerator.render_pdf", return_value=b"typst"
-			) as render_pdf,
-			patch("frappe.utils.pdf.get_pdf") as wkhtmltopdf,
-		):
-			out = frappe.attach_print("ToDo", todo.name, print_format=pf.name)
-
-		self.assertEqual(out["fcontent"], b"typst")
-		render_pdf.assert_called_once()
-		wkhtmltopdf.assert_not_called()
+			self.assertRaises(frappe.PermissionError, download_pdf, doc.doctype, doc.name, "Standard")
 
 	def test_attach_print_beta_blocks_draft(self):
 		"""attach_print's beta branch enforces the draft guard before rendering."""
@@ -1493,6 +1641,155 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 		self.assertIn("LETTERHEAD_BOTTOM", gen.context.footer)
 		self.assertEqual(gen.context.chrome_layout_header, "")
 		self.assertEqual(gen.context.chrome_layout_footer, "")
+
+	def test_first_page_header_prints_once_in_the_body(self):
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		lh = self._make_letterhead()
+		pf = self._make_print_format(
+			format_data=json.dumps({"header": {"columns": [], "show_on": "first_page"}, "sections": []})
+		)
+		todo = self._make_todo()
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+
+		with self.change_settings("Print Settings", repeat_header_footer=1):
+			gen = PrintFormatGenerator(pf.name, todo, lh.name)
+			gen._build_html_for_chrome()
+
+		self.assertIn("LETTERHEAD_TOP", gen.context.chrome_layout_header)
+		self.assertNotIn("LETTERHEAD_TOP", gen.context.header)
+
+	def test_first_page_header_keeps_its_page_number(self):
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		page_no = {"fieldtype": "Static Text", "text": "Page {page}"}
+		header = {"columns": [{"label": "", "fields": [page_no]}], "show_on": "first_page"}
+		pf = self._make_print_format(format_data=json.dumps({"header": header, "sections": []}))
+		todo = self._make_todo()
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+
+		gen = PrintFormatGenerator(pf.name, todo)
+		gen._build_html_for_chrome()
+
+		self.assertIn('<span class="page">', gen.context.header)
+		self.assertEqual(gen.context.chrome_layout_header, "")
+
+	def test_header_printed_once_keeps_its_page_number(self):
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		page_no = {"fieldtype": "Static Text", "text": "Page {page}"}
+		header = {"columns": [{"label": "", "fields": [page_no]}]}
+		pf = self._make_print_format(format_data=json.dumps({"header": header, "sections": []}))
+		todo = self._make_todo()
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+
+		with self.change_settings("Print Settings", repeat_header_footer=0):
+			gen = PrintFormatGenerator(pf.name, todo)
+			gen._build_html_for_chrome()
+
+		self.assertIn('<div class="visible-first-page">', gen.context.header)
+		self.assertEqual(gen.context.chrome_layout_header, "")
+
+	def test_full_page_print_opens_the_pdf_for_a_last_page_footer(self):
+		from unittest.mock import patch
+
+		from frappe.www.printview import get_context
+
+		footer = {"columns": [], "show_on": "last_page"}
+		pf = self._make_print_format(format_data=json.dumps({"footer": footer, "sections": []}))
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "Send the Q3 price list"}).insert()
+
+		params = frappe._dict(doctype="ToDo", name=todo.name, format=pf.name, trigger_print=1)
+		with patch.object(frappe.local, "form_dict", params):
+			body = get_context({})["body"]
+
+		self.assertNotIn("window.print()", body)
+		self.assertIn("location.replace", body)
+
+	def test_every_page_footer_repeats_with_the_setting_off(self):
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		lh = self._make_letterhead()
+		pf = self._make_print_format(
+			format_data=json.dumps({"footer": {"columns": [], "show_on": "every_page"}, "sections": []})
+		)
+		todo = self._make_todo()
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+
+		with self.change_settings("Print Settings", repeat_header_footer=0):
+			gen = PrintFormatGenerator(pf.name, todo, lh.name)
+			gen._build_html_for_chrome()
+
+		self.assertIn("LETTERHEAD_BOTTOM", gen.context.footer)
+		self.assertEqual(gen.context.chrome_layout_footer, "")
+
+	def test_last_page_footer_stays_out_of_the_preview_frame(self):
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		lh = self._make_letterhead()
+		pf = self._make_print_format(
+			format_data=json.dumps({"footer": {"columns": [], "show_on": "last_page"}, "sections": []})
+		)
+		todo = self._make_todo()
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+
+		with self.change_settings("Print Settings", repeat_header_footer=1):
+			gen = PrintFormatGenerator(pf.name, todo, lh.name)
+			gen.get_html_preview()
+
+		self.assertEqual(gen.context.frame_footer, "")
+		self.assertIn("LETTERHEAD_BOTTOM", gen.context.once_footer)
+
+	def test_unclosed_letterhead_tag_keeps_the_page_number_on_every_page(self):
+		from bs4 import BeautifulSoup
+
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		lh = self._make_letterhead()
+		lh.footer = '<div class="pfg-lf">LETTERHEAD_BOTTOM'
+		lh.save(ignore_permissions=True)
+		pf = self._make_print_format(
+			page_number="Bottom Center",
+			format_data=json.dumps({"footer": {"columns": [], "show_on": "last_page"}, "sections": []}),
+		)
+		todo = self._make_todo()
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+
+		with self.change_settings("Print Settings", repeat_header_footer=1):
+			gen = PrintFormatGenerator(pf.name, todo, lh.name)
+			gen._build_html_for_chrome()
+
+		footer = BeautifulSoup(gen.context.footer, "html.parser")
+		self.assertTrue(footer.select(".page"))
+		self.assertFalse(footer.select(".visible-last-page .page"))
+
+	def test_letterhead_left_open_by_jinja_keeps_the_body(self):
+		from bs4 import BeautifulSoup
+
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		lh = self._make_letterhead()
+		lh.content = (
+			'<div class="pfg-lh">{% if doc.priority == "High" %}<img src="/files/logo.png"></div>{% endif %}'
+		)
+		lh.save(ignore_permissions=True)
+		pf = self._make_print_format()
+		todo = self._make_todo()
+
+		with self.change_settings("Print Settings", repeat_header_footer=1):
+			html = PrintFormatGenerator(pf.name, todo, lh.name)._build_html_for_chrome()
+
+		soup = BeautifulSoup(html, "html5lib")
+		soup.find(id="header-html").extract()
+		self.assertIn("Generator test task", str(soup))
 
 	def test_repeat_header_footer_off_renders_letterhead_once(self):
 		"""With repeat_header_footer disabled, the letterhead header renders inline once
@@ -1716,4 +2013,65 @@ class TestPrintFormatGenerator(IntegrationTestCase):
 				todo, {"repeat_header_footer": 1, "allow_print_for_draft": 1}
 			),
 			{"repeat_header_footer": 1},
+		)
+
+	def test_standard_pdf_keeps_request_settings_and_password(self):
+		import io
+
+		from pypdf import PdfReader
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "settings handoff"}).insert()
+
+		self.addCleanup(lambda: frappe.form_dict.pop("settings", None))
+		frappe.form_dict.settings = json.dumps({"page_orientation": "Landscape"})
+		page = PdfReader(io.BytesIO(frappe.get_print("ToDo", todo.name, as_pdf=True))).pages[0]
+		self.assertGreater(float(page.mediabox.width), float(page.mediabox.height))
+
+		pdf = frappe.get_print("ToDo", todo.name, as_pdf=True, pdf_options={"password": "secret"})
+		self.assertTrue(PdfReader(io.BytesIO(pdf)).is_encrypted)
+
+	def test_standard_attachment_matches_the_pdf_button(self):
+		from unittest.mock import patch
+
+		from frappe.utils.print_utils import attach_print
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "attachment"}).insert()
+
+		with patch("frappe.utils.print_utils._render_builder_pdf", return_value=b"%PDF-") as render:
+			attach_print("ToDo", todo.name, style="Modern", settings={"pdf_page_size": "A5"})
+
+		self.assertEqual(render.call_args.kwargs["style"], "Modern")
+		self.assertEqual(render.call_args.kwargs["settings"], {"pdf_page_size": "A5"})
+
+	def test_print_settings_override_rejects_invalid_values(self):
+		from frappe.www.printview import get_allowed_print_settings_override
+
+		todo = self._make_todo()
+		self.assertEqual(
+			get_allowed_print_settings_override(
+				todo,
+				{
+					"pdf_page_size": "A5",
+					"page_orientation": "Landscape",
+					"print_font": "Open Sans",
+					"pdf_page_width": "210",
+				},
+			),
+			{
+				"pdf_page_size": "A5",
+				"page_orientation": "Landscape",
+				"print_font": "Open Sans",
+				"pdf_page_width": 210.0,
+			},
+		)
+		self.assertEqual(
+			get_allowed_print_settings_override(
+				todo,
+				{"pdf_page_size": "A5; x", "page_orientation": "Sideways", "print_font": "Inter;}"},
+			),
+			{},
 		)

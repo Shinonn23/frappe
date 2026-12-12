@@ -14,7 +14,10 @@ frappe.ui.get_print_settings = function (
 	var default_letter_head = "";
 
 	if (locals[":Company"] && locals[":Company"][company]) {
-		default_letter_head = locals[":Company"][company]["default_letter_head"] || "";
+		default_letter_head =
+			locals[":Company"][company]["default_letter_head_report"] ||
+			frappe.defaults.get_default("letter_head_report") ||
+			"";
 	}
 
 	var columns = [
@@ -31,7 +34,8 @@ frappe.ui.get_print_settings = function (
 		{
 			fieldtype: "Check",
 			fieldname: "with_letter_head",
-			label: __("With Letter head"),
+			label: __("With Letter Head"),
+			default: 1,
 		},
 		{
 			fieldtype: "Link",
@@ -40,6 +44,14 @@ frappe.ui.get_print_settings = function (
 			depends_on: "with_letter_head",
 			options: "Letter Head",
 			default: letter_head || default_letter_head,
+			get_query: () => {
+				return {
+					filters: {
+						letter_head_for: "Report",
+						disabled: 0,
+					},
+				};
+			},
 		},
 	];
 
@@ -268,48 +280,35 @@ frappe.ui.form.qz_fail = function (e) {
 	);
 };
 
-frappe.provide("frappe.printing");
-frappe.printing.convert_to_builder = function (doc) {
-	const method = "frappe.printing.doctype.print_format.print_format.";
-	if (doc.standard === "Yes" && !frappe.boot.developer_mode) {
-		frappe.prompt(
-			{
-				fieldname: "name",
-				fieldtype: "Data",
-				label: __("New Format Name"),
-				reqd: 1,
-				default: __("{0} (New Builder)", [doc.name]),
-				description: __(
-					"{0} is a standard format and cannot be changed. A copy with this name will open in the new builder.",
-					[doc.name.bold()]
-				),
-			},
-			(values) => {
-				frappe
-					.xcall(method + "create_custom_format", {
-						doctype: doc.doc_type,
-						name: values.name,
-						based_on: doc.name,
-					})
-					.then((created) =>
-						frappe.set_route("print-format-builder-beta", created.name)
-					);
-			},
-			__("Convert to new builder"),
-			__("Create copy")
-		);
-		return;
+frappe.ui.form.attach_pdf = function (doctype, name, args = {}) {
+	const format = args.format || frappe.get_meta(doctype)?.default_print_format;
+	const print_format = locals[":Print Format"]?.[format] || {};
+	if (print_format.custom_format || print_format.raw_printing) {
+		args = { ...args, pdf_generator: print_format.pdf_generator || "chrome" };
 	}
-	frappe.confirm(
-		__(
-			"The layout of {0} will be rewritten for the new builder. The original layout is kept as a backup you can restore from the Print Format form. Continue?",
-			[doc.name.bold()]
-		),
-		() => {
-			frappe.xcall(method + "convert_to_builder", { name: doc.name }).then(() => {
-				frappe.model.clear_doc("Print Format", doc.name);
-				frappe.set_route("print-format-builder-beta", doc.name);
-			});
-		}
-	);
+	return frappe
+		.xcall(
+			"frappe.utils.print_format.attach_pdf",
+			Object.assign({ doctype, name }, args),
+			"POST",
+			{ freeze: true, freeze_message: __("Attaching PDF...") }
+		)
+		.then((file) => {
+			const link = `<a href="${encodeURI(
+				file.file_url
+			)}" target="_blank">${frappe.utils.escape_html(file.file_name)}</a>`;
+			frappe.show_alert(
+				{
+					message: __("Attached {0}", [link]),
+					subtitle: file.kept_previous
+						? __("The earlier PDF is protected, so it was kept.")
+						: "",
+					indicator: "green",
+				},
+				10
+			);
+			const frm = frappe.views.formview?.[doctype]?.frm;
+			if (frm?.docname === name) frm.sidebar?.reload_docinfo();
+			return file;
+		});
 };

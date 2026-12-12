@@ -1,4 +1,18 @@
-from frappe.printing.doctype.print_format.print_format import create_custom_format
-from frappe.printing.page.print_format_builder_beta.print_format_builder_beta import get_google_fonts
+# Copyright (c) 2021, Frappe Technologies Pvt. Ltd. and Contributors
+# MIT License. See license.txt
 
-__all__ = ["create_custom_format", "get_google_fonts"]
+
+import functools
+
+import frappe
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def get_google_fonts():
+	return _get_google_fonts()
+
+
+@functools.lru_cache
+def _get_google_fonts():
+	file_path = frappe.get_app_path("frappe", "data", "google_fonts.json")
+	return frappe.parse_json(frappe.read_file(file_path))

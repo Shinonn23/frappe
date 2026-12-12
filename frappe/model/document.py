@@ -376,6 +376,23 @@ def get_doc_from_dict(data: dict[str, Any], **kwargs) -> "Document":
 	raise ImportError(data["doctype"])
 
 
+def read_doc(doctype: str, name: str | int | dict | None = None, /) -> "Document":
+	"""Return a document as the current user is allowed to see it.
+
+	Raises `frappe.PermissionError` without read permission, then removes the fields the user can't
+	read and masks masked fields. Use it for documents sent to the user. The returned document can't
+	be saved; use `frappe.get_doc` for documents you change.
+
+	:param doctype: DocType of the document.
+	:param name: Name of the document, or filters to find it. Omit it for a Single DocType.
+	"""
+	doc = get_doc(doctype) if name is None else get_doc(doctype, name)
+	doc.check_permission("read")
+	doc.apply_fieldlevel_read_permissions()
+	return doc
+
+
+
 def get_lazy_doc(
 	doctype: str, name: str, *, for_update=None, check_permission: str | bool | None = None
 ) -> "Document":

@@ -1,18 +1,20 @@
 # Copyright (c) 2017, Frappe Technologies and contributors
 # License: MIT. See LICENSE
 
-import json
 import re
 from datetime import datetime
 
 import frappe
 import frappe.utils
 from frappe import _
+from frappe.custom.doctype.property_setter.property_setter import delete_property_setter
 from frappe.model.document import Document
 from frappe.printing.layout import iter_fields, iter_nodes, iter_zones
 from frappe.utils.jinja import validate_template
-from frappe.utils.print_format_generator import download_pdf, get_html
 
+#: The fields the builder may hold in `draft_data`. Everything the builder can edit
+#: belongs here — a field left out stays live, so a margin would apply instantly
+#: while the layout waited for Save & Apply.
 BUILDER_DRAFT_FIELDS = (
 	"format_data",
 	"font",
@@ -26,17 +28,19 @@ BUILDER_DRAFT_FIELDS = (
 	"label_color",
 	"value_color",
 	"css",
+	# written once when a classic format is converted on open
 	"classic_format_data",
 	"print_format_builder",
 	"print_format_builder_beta",
 	"pdf_generator",
+	"pdf_standard",
 	"roles",
 )
 
-STORED_RENDERERS = ("PlutoPrint", "Typst", "WeasyPrint")
-
 
 class PrintFormat(Document):
+	_DOCTYPE_NAME = "Print Format"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -49,6 +53,7 @@ class PrintFormat(Document):
 		absolute_value: DF.Check
 		align_labels_right: DF.Check
 		classic_format_data: DF.Code | None
+		converted_from: DF.Data | None
 		css: DF.Code | None
 		custom_format: DF.Check
 		default_print_language: DF.Link | None
@@ -69,13 +74,19 @@ class PrintFormat(Document):
 		page_number: DF.Literal[
 			"Hide", "Top Left", "Top Center", "Top Right", "Bottom Left", "Bottom Center", "Bottom Right"
 		]
-		paper_size: DF.Literal["", "A4", "A5", "A3", "Letter", "Legal", "Receipt 80 mm", "Receipt 58 mm"]
-		pdf_generator: DF.Literal["", "wkhtmltopdf", "chrome", "PlutoPrint", "Typst", "WeasyPrint"]
-		preview_image: DF.AttachImage | None
+		paper_height: DF.Float
+		paper_size: DF.Literal[
+			"", "A4", "A5", "A3", "Letter", "Legal", "Receipt 80 mm", "Receipt 58 mm", "Custom"
+		]
+		paper_width: DF.Float
+		pdf_generator: DF.Literal["chrome", "PlutoPrint", "Typst"]
+		pdf_standard: DF.Literal["", "PDF/A-2b", "PDF/A-3b"]
 		print_format_builder: DF.Check
 		print_format_builder_beta: DF.Check
 		print_format_for: DF.Literal["DocType", "Report"]
 		print_format_type: DF.Literal["Jinja", "JS"]
+		published_by: DF.Link | None
+		published_on: DF.Datetime | None
 		raw_commands: DF.Code | None
 		raw_printing: DF.Check
 		report: DF.Link | None
@@ -97,30 +108,49 @@ class PrintFormat(Document):
 			order_by="document_type desc",
 		)
 		self.set_onload("print_templates", templates)
+
 		from frappe.printing.doctype.print_format.classic_converter import renders_from_file
-		from frappe.utils.print_utils import resolve_pdf_generator
 
 		self.set_onload("renders_from_file", renders_from_file(self))
-		self.set_onload("pdf_generator", resolve_pdf_generator(self))
 
 	def before_save(self):
 		if self.print_format_for == "Report":
 			self.custom_format = 1
 
+		# standard formats render from their app's .html template and Print Designer
+		# formats from their own renderer — the beta renderer can read neither
 		if (
-			self.print_format_builder_beta
+			self.is_new()
 			and not self.custom_format
-			and self.pdf_generator not in STORED_RENDERERS
+			and self.standard != "Yes"
+			and not self.get("print_designer")
 		):
-			self.pdf_generator = "chrome"
+			self.print_format_builder_beta = 1
+
+		self.published_on = self.modified
+		self.published_by = self.modified_by
 
 	def get_html(self, docname, letterhead=None):
+		from frappe.utils.print_format_generator import get_html
+
 		return get_html(self.doc_type, docname, self.name, letterhead)
 
 	def download_pdf(self, docname, letterhead=None):
+		from frappe.utils.print_format_generator import download_pdf
+
 		return download_pdf(self.doc_type, docname, self.name, letterhead)
 
 	def validate(self):
+		from frappe.utils.print_utils import get_pdf_generators, resolve_pdf_generator
+
+		known = get_pdf_generators()
+		if not self.pdf_generator:
+			generator = resolve_pdf_generator(self)
+			if generator in known:
+				self.pdf_generator = generator
+		elif self.pdf_generator not in known:
+			self.pdf_generator = "chrome"
+
 		if (
 			self.standard == "Yes"
 			and not frappe.local.conf.get("developer_mode")
@@ -133,8 +163,6 @@ class PrintFormat(Document):
 		# old_doc_type is required for clearing item cache
 		self.old_doc_type = frappe.db.get_value("Print Format", self.name, "doc_type")
 
-		self.extract_images()
-
 		if not self.module:
 			doc_type = "DocType" if self.print_format_for == "DocType" else "Report"
 			document_name = self.doc_type if self.print_format_for == "DocType" else self.report
@@ -143,87 +171,33 @@ class PrintFormat(Document):
 		if self.html and self.print_format_type != "JS":
 			validate_template(self.html)
 
+		self.validate_paper_size()
+
 		if self.custom_format and self.raw_printing and not self.raw_commands:
 			frappe.throw(_("{0} are required").format(frappe.bold(_("Raw Commands"))), frappe.MandatoryError)
 
 		if self.custom_format and not self.html and not self.raw_printing:
 			frappe.throw(_("{0} is required").format(frappe.bold(_("HTML"))), frappe.MandatoryError)
 
+		if self.print_format_for == "DocType" and not self.doc_type:
+			frappe.throw(_("{0} is required").format(frappe.bold(_("DocType"))), frappe.MandatoryError)
+
 		if self.print_format_for == "Report" and not self.report:
 			frappe.throw(_("{0} is required").format(frappe.bold(_("Report"))), frappe.MandatoryError)
 
 		self.validate_colors()
 		self.validate_conditions()
-		self.validate_no_classic_layout()
-		self.validate_weasyprint_choice()
-		self.validate_weasyprint_layout()
 		self.validate_typst_renderer()
 		self.validate_plutoprint_renderer()
 
-	def validate_no_classic_layout(self):
-		"""A builder format cannot carry a classic list layout; conversion is explicit."""
-		from frappe.printing.doctype.print_format.classic_converter import is_classic_layout
-		from frappe.utils.print_format_generator import classic_layout_message
-
-		if self.print_format_builder_beta and is_classic_layout(self.format_data):
-			frappe.throw(classic_layout_message())
-
-	def extract_images(self):
-		from frappe.core.doctype.file.utils import extract_images_from_html
-		from frappe.printing.doctype.print_format.classic_converter import is_classic_layout
-
-		if self.print_format_builder_beta:
+	def validate_paper_size(self):
+		if self.paper_size != "Custom" or self.print_format_builder_beta or self.raw_printing:
 			return
-
-		if is_classic_layout(self.format_data):
-			data = json.loads(self.format_data)
-			for df in data:
-				if df.get("fieldtype") and df["fieldtype"] in ("HTML", "Custom HTML") and df.get("options"):
-					df["options"] = extract_images_from_html(self, df["options"])
-			self.format_data = json.dumps(data)
-
-	def validate_weasyprint_choice(self):
-		"""WeasyPrint is deprecated: a new format cannot start on it."""
-		if self.pdf_generator != "WeasyPrint" or not self.is_new():
-			return
-		if frappe.flags.in_migrate or frappe.flags.in_install:
-			return
-		frappe.throw(
-			_("WeasyPrint is deprecated and cannot be selected for a new format. Use Chrome instead."),
-			title=_("Renderer unavailable"),
-		)
-
-	def validate_weasyprint_layout(self):
-		"""The frozen WeasyPrint generator drops the new builder's blocks and styling;
-		refuse them at save time, except for an untouched layout that already rendered
-		through WeasyPrint."""
-		if self.pdf_generator != "WeasyPrint" or self.is_new():
-			return
-		if frappe.flags.in_migrate or frappe.flags.in_install:
-			return
-		from frappe.utils.weasyprint_legacy import legacy_blockers
-
-		try:
-			layout = frappe.parse_json(self.format_data) if self.format_data else {}
-		except Exception:
-			layout = {}
-		blockers = legacy_blockers(self, layout)
-		if not blockers:
-			return
-		before = self.get_doc_before_save()
-		if before and before.pdf_generator == "WeasyPrint":
-			try:
-				unchanged = frappe.parse_json(before.format_data or "{}") == layout
-			except Exception:
-				unchanged = False
-			if unchanged:
-				return
-		frappe.throw(
-			_("WeasyPrint cannot render this format: {0}. Switch the PDF Renderer to Chrome.").format(
-				", ".join(blockers)
-			),
-			title=_("WeasyPrint renderer unavailable"),
-		)
+		if frappe.utils.flt(self.paper_width) <= 0 or frappe.utils.flt(self.paper_height) <= 0:
+			frappe.throw(
+				_("Enter a Paper Width and Paper Height above 0 for a Custom paper size."),
+				title=_("Invalid Paper Size"),
+			)
 
 	def validate_plutoprint_renderer(self):
 		from frappe.utils.pdf_generator.pluto import plutoprint_blockers
@@ -252,6 +226,7 @@ class PrintFormat(Document):
 			layout = {}
 
 		if self.pdf_generator != "Typst":
+			# the mirror gate: raw Typst markup can't render anywhere else
 			if has_typst_blocks(layout):
 				frappe.throw(
 					_("This format uses a Typst block, so its PDF Renderer must be Typst."),
@@ -295,6 +270,7 @@ class PrintFormat(Document):
 					sample_loaded = True
 				try:
 					if sample_doc is None:
+						# no document to render against — check the template alone
 						get_jenv().parse(markup)
 						continue
 					markup = render_typst_template(markup, {"doc": sample_doc})
@@ -359,36 +335,38 @@ class PrintFormat(Document):
 			frappe.clear_cache(doctype=self.doc_type)
 
 		self.export_doc()
-		self.enqueue_preview_generation()
+		self.clear_default_print_format_if_disabled()
 
-	def enqueue_preview_generation(self):
-		"""Refresh the preview image in the background so saving the format isn't blocked by
-		the (slow) Chromium render. Deduplicated so rapid saves don't pile up renders."""
-		if (
-			frappe.flags.in_import
-			or frappe.flags.in_migrate
-			or frappe.flags.in_install
-			or frappe.flags.in_patch
-			or frappe.in_test
-		):
-			return
-		if self.print_format_for != "DocType" or not self.doc_type:
+	def clear_default_print_format_if_disabled(self):
+		"""If this format is disabled while set as its DocType's default, unset it as default."""
+		if not (self.disabled and self.doc_type and self.clear_default_print_format()):
 			return
 
-		frappe.enqueue(
-			generate_preview,
-			queue="short",
-			enqueue_after_commit=True,
-			job_id=f"print_format_preview::{self.name}",
-			deduplicate=True,
-			name=self.name,
+		frappe.msgprint(
+			_(
+				"{0} was the default print format for {1}. Since it is now disabled, it has been removed as the default."
+			).format(frappe.bold(self.name), frappe.bold(self.doc_type)),
+			indicator="orange",
+			alert=True,
 		)
+
+	def clear_default_print_format(self) -> bool:
+		meta = frappe.get_meta(self.doc_type)
+		if meta.default_print_format != self.name:
+			return False
+
+		if meta.custom:
+			frappe.db.set_value("DocType", self.doc_type, "default_print_format", "")
+		else:
+			delete_property_setter(self.doc_type, "default_print_format")
+
+		frappe.clear_cache(doctype=self.doc_type)
+		return True
 
 	def after_rename(self, old: str, new: str, *args, **kwargs):
 		if self.doc_type:
 			frappe.clear_cache(doctype=self.doc_type)
 
-		# update property setter default_print_format if set
 		frappe.db.set_value(
 			"Property Setter",
 			{
@@ -400,6 +378,9 @@ class PrintFormat(Document):
 			"value",
 			new,
 		)
+		frappe.db.set_value(
+			"Print Format", {"converted_from": old}, "converted_from", new, update_modified=False
+		)
 
 	def export_doc(self):
 		from frappe.modules.utils import export_module_json
@@ -409,6 +390,8 @@ class PrintFormat(Document):
 	def on_trash(self):
 		if self.doc_type:
 			frappe.clear_cache(doctype=self.doc_type)
+			if frappe.db.exists("DocType", self.doc_type):
+				self.clear_default_print_format()
 
 
 def _iter_conditions(layout):
@@ -452,28 +435,23 @@ COPIED_PRINT_OPTIONS = (
 )
 
 
-@frappe.whitelist()
-def create_custom_format(
-	doctype: str, name: str | int, based_on: str = "Standard", beta: str | int | bool = True
-):
-	if not frappe.parse_json(beta):
-		frappe.throw(_("The classic builder can no longer create formats"))
-
-	from frappe.printing.doctype.print_format.classic_converter import (
-		convert_print_format,
-		is_classic_layout,
-		renders_from_file,
-	)
-
+@frappe.whitelist(methods=["POST"])
+def create_custom_format(doctype: str, name: str | int, based_on: str = "Standard"):
 	doc = frappe.new_doc("Print Format")
 	doc.doc_type = doctype
 	doc.name = name
 	doc.print_format_builder_beta = 1
+	from frappe.printing.doctype.print_format.classic_converter import (
+		create_default_layout,
+		renders_from_file,
+	)
+
 	source = None
 	if based_on and based_on != "Standard":
-		source = frappe.get_doc("Print Format", based_on)
-		source.check_permission("read")
+		source = frappe.read_doc("Print Format", based_on)
 		if renders_from_file(source):
+			# "Based On" is fixed to the selected format in the print view, so a
+			# refusal here would be a dead end
 			frappe.msgprint(
 				_("{0} is rendered from an HTML file, so this format starts from the standard layout").format(
 					source.name
@@ -485,67 +463,11 @@ def create_custom_format(
 		doc.format_data = source.format_data
 		for fieldname in COPIED_PRINT_OPTIONS:
 			doc.set(fieldname, source.get(fieldname))
-		if not doc.format_data or is_classic_layout(doc.format_data):
-			convert_print_format(doc)
-			doc.classic_format_data = None
 	else:
-		from frappe.printing.doctype.print_format.classic_converter import create_default_layout
-
+		# seed the layout so the format prints something before its first Save & Apply
 		doc.format_data = frappe.as_json(create_default_layout(frappe.get_meta(doctype)))
 	doc.insert()
 	return doc
-
-
-def _persist_conversion(doc):
-	"""Standard formats are file-backed: write the row without exporting, so the
-	app's fixture stays classic and a later sync can restore it."""
-	from frappe.printing.doctype.print_format.classic_converter import conversion_values
-
-	if doc.standard == "Yes":
-		frappe.db.set_value(
-			"Print Format",
-			doc.name,
-			{"format_data": doc.format_data, **conversion_values(doc)},
-			update_modified=False,
-		)
-		frappe.clear_cache(doctype=doc.doc_type)
-	else:
-		doc.save()
-
-
-@frappe.whitelist()
-def convert_to_builder(name: str):
-	"""Rewrite a classic format's layout for the new builder, keeping the original
-	in `classic_format_data`."""
-	from frappe.printing.doctype.print_format.classic_converter import convert_print_format, renders_from_file
-
-	_require_str(name=name)
-	doc = frappe.get_doc("Print Format", name)
-	doc.check_permission("write")
-	if renders_from_file(doc):
-		frappe.throw(_("{0} is rendered from an HTML file and cannot be converted").format(frappe.bold(name)))
-	if doc.standard == "Yes" and not frappe.conf.developer_mode:
-		frappe.throw(_("Standard print formats can only be converted in developer mode"))
-	dropped = None if doc.print_format_builder_beta else convert_print_format(doc)
-	if dropped is None:
-		frappe.throw(_("{0} is not a classic print format").format(frappe.bold(name)))
-	_persist_conversion(doc)
-	return {"dropped": dropped}
-
-
-@frappe.whitelist()
-def restore_classic_layout(name: str):
-	"""Undo `convert_to_builder` from the `classic_format_data` backup."""
-	from frappe.printing.doctype.print_format.classic_converter import restore_classic_format
-
-	_require_str(name=name)
-	doc = frappe.get_doc("Print Format", name)
-	doc.check_permission("write")
-	if doc.standard == "Yes" and not frappe.conf.developer_mode:
-		frappe.throw(_("Standard print formats can only be restored in developer mode"))
-	if not restore_classic_format(doc):
-		frappe.throw(_("{0} has no classic layout to restore").format(frappe.bold(name)))
-	_persist_conversion(doc)
 
 
 def _draft_payload(data: str | dict | None) -> dict:
@@ -557,9 +479,17 @@ def _draft_payload(data: str | dict | None) -> dict:
 
 
 def _writable_format(name: str, modified: str | datetime):
-	"""The format, refusing the write if the caller's copy is behind the database."""
+	"""The format, refusing the write if the caller's copy is behind the database.
+
+	`db_set` skips the timestamp check `save()` would run, so a second editor — or
+	an autosave still in flight when Save & Apply lands — would otherwise overwrite
+	a newer draft, or bring a discarded one back. `modified` is required for the
+	same reason `client.save` sends one: a caller without it cannot be checked.
+	"""
 	doc = frappe.get_doc("Print Format", name)
 	doc.check_permission("write")
+	# lock the row for the rest of the transaction, so the check and the write that
+	# follows it can't interleave with another request doing the same
 	current = frappe.db.get_value("Print Format", name, "modified", for_update=True)
 	if frappe.utils.cstr(current) != frappe.utils.cstr(modified):
 		frappe.throw(
@@ -571,7 +501,7 @@ def _writable_format(name: str, modified: str | datetime):
 	return doc
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def save_draft(name: str, data: str | dict, modified: str | datetime):
 	"""Store the builder's in-progress changes without touching what prints."""
 	doc = _writable_format(name, modified)
@@ -589,7 +519,7 @@ def _check_draft(doc, payload):
 	doc.validate_conditions()
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def apply_draft(name: str, modified: str | datetime, data: str | dict | None = None):
 	"""Copy the draft onto the fields that print, then clear it."""
 	doc = _writable_format(name, modified)
@@ -625,7 +555,7 @@ def _record_version(doc, snapshot_type: str, fields: dict, label: str | None = N
 	).insert(ignore_permissions=True)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def save_version(name: str, label: str, data: str | dict, modified: str | datetime):
 	"""Keep a named copy of the builder draft that can be restored later."""
 	_require_str(name=name, label=label)
@@ -642,7 +572,7 @@ def _require_str(**values):
 			frappe.throw(_("{0} must be text").format(key), frappe.ValidationError)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def delete_version(name: str, version: str):
 	"""Remove a recorded version; the format itself is untouched."""
 	_require_str(name=name, version=version)
@@ -651,7 +581,7 @@ def delete_version(name: str, version: str):
 	frappe.delete_doc("Version", version, ignore_permissions=True)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_versions(name: str):
 	"""Versions recorded by the builder, newest first."""
 	_require_str(name=name)
@@ -682,7 +612,7 @@ def get_versions(name: str):
 	return out
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_version_fields(name: str, version: str):
 	"""The builder fields a recorded version holds, for previewing it."""
 	_require_str(name=name, version=version)
@@ -698,7 +628,7 @@ def _version_snapshot(name: str, version: str) -> dict:
 	return snapshot
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def restore_version(name: str, version: str, modified: str | datetime):
 	"""Load a recorded version into the draft; what prints waits for Save & Apply."""
 	_require_str(name=name, version=version)
@@ -708,7 +638,7 @@ def restore_version(name: str, version: str, modified: str | datetime):
 	return doc.modified
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def discard_draft(name: str, modified: str | datetime):
 	"""Throw away the draft; what prints is untouched either way."""
 	doc = _writable_format(name, modified)
@@ -716,7 +646,7 @@ def discard_draft(name: str, modified: str | datetime):
 	return doc.modified
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def make_default(name: str):
 	"""Set print format as default"""
 	print_format = frappe.get_doc("Print Format", name)
@@ -753,61 +683,7 @@ def printable_sample(doctype: str) -> str | None:
 	return sample[0] if sample else None
 
 
-def generate_preview(name: str) -> str | None:
-	"""Render this format against a sample document, screenshot the HTML via the
-	bundled Chromium, and store the result in the format's `preview_image` field.
-
-	Uses `db_set` rather than `save` so it works for standard formats too (whose
-	`validate` blocks saving) and skips the full validation cycle. Returns the new
-	image URL, or None when there's no printable sample to render against."""
-	doc = frappe.get_doc("Print Format", name)
-
-	sample_name = printable_sample(doc.doc_type)
-	if not sample_name:
-		return
-
-	from frappe.utils.file_manager import save_file
-	from frappe.utils.preview import get_preview_from_html
-
-	try:
-		frappe.flags.ignore_print_format_roles = True
-		html = frappe.get_print(doc.doc_type, sample_name, name)
-		# 850px ≈ 8.3in at 96dpi — matches the print sheet width so margin:auto
-		# centers correctly and the screenshot captures the full page width.
-		image = get_preview_from_html(html, format="webp", width=850)
-	except Exception:
-		frappe.local.message_log = []
-		frappe.log_error(f"Print format preview generation failed: {name}")
-		return None
-	finally:
-		frappe.flags.ignore_print_format_roles = False
-
-	# Drop the previous preview file (if any) before storing the fresh one.
-	# Use ignore_permissions=True because the file may have been generated by a different
-	# user and the current caller might not own it — but only delete files that are
-	# actually attached to this Print Format to prevent preview_image from being used
-	# to delete arbitrary File records.
-	if doc.preview_image:
-		old = frappe.db.get_value(
-			"File",
-			{"file_url": doc.preview_image, "attached_to_doctype": "Print Format", "attached_to_name": name},
-			"name",
-		)
-		if old:
-			frappe.delete_doc("File", old, ignore_permissions=True, delete_permanently=True)
-
-	fname = f"pf-preview-{frappe.generate_hash(length=10)}.webp"
-	file = save_file(fname, image, "Print Format", name, is_private=1)
-	# Don't bump `modified` — generating a preview isn't a content edit. Otherwise the
-	# background refresh would stale-date an open form and break its next save with a
-	# timestamp mismatch.
-	doc.db_set("preview_image", file.file_url, update_modified=False)
-	return file.file_url
-
-
 def can_print_with(print_format: "PrintFormat") -> bool:
-	if frappe.flags.ignore_print_format_roles:
-		return True
 	roles = {row.role for row in print_format.get("roles") or []}
 	return not roles or bool(roles.intersection(frappe.get_roles()))
 

@@ -106,6 +106,7 @@ def get_bootinfo():
 	load_country_doc(bootinfo)
 	load_currency_docs(bootinfo)
 
+	bootinfo.document_print_format_modules = hooks.document_print_format_modules or []
 	for method in hooks.boot_session or []:
 		frappe.get_attr(method)(bootinfo)
 

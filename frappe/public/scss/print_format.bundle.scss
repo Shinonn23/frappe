@@ -3,6 +3,12 @@
 @import "./common/global.scss";
 @import "./common/icons.scss";
 @import "~bootstrap/scss/bootstrap";
+
+body {
+	font-weight: $font-weight-base;
+	color: $body-color;
+}
+
 @import "./common/quill_content.scss";
 
 // global.scss sets html, body { height: 100% } for the desk; in paged media

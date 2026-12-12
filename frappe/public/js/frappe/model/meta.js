@@ -293,7 +293,7 @@ $.extend(frappe.meta, {
 	},
 
 	get_print_formats: function (doctype) {
-		var print_format_list = ["Standard"];
+		var print_format_list = frappe.boot.document_print_format_modules?.length ? [] : ["Standard"];
 		var default_print_format = locals.DocType[doctype].default_print_format;
 		let enable_raw_printing = frappe.model.get_doc(
 			":Print Settings",
@@ -317,6 +317,7 @@ $.extend(frappe.meta, {
 		});
 
 		if (
+			!frappe.boot.document_print_format_modules?.length &&
 			default_print_format &&
 			default_print_format != "Standard" &&
 			!restricted.includes(default_print_format)

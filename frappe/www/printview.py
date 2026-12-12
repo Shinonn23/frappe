@@ -2,7 +2,6 @@
 # License: MIT. See LICENSE
 
 import copy
-import json
 import os
 import re
 from typing import TYPE_CHECKING, Optional, TypedDict
@@ -11,13 +10,15 @@ import frappe
 from frappe import _, cstr, get_module_path
 from frappe.core.doctype.access_log.access_log import make_access_log
 from frappe.core.doctype.document_share_key.document_share_key import is_expired
-from frappe.printing.doctype.print_format.classic_converter import (
-	is_classic_layout,
-	uses_beta_renderer,
-	uses_legacy_weasyprint,
-)
+from frappe.printing.doctype.print_format.print_format import can_print_with, check_print_format_roles
 from frappe.utils import cint, escape_html, flt, strip_html
 from frappe.utils.jinja_globals import is_rtl
+from frappe.utils.print_utils import (
+	HTML_PDF_GENERATORS,
+	convert_uom,
+	parse_float_and_unit,
+	resolve_pdf_generator,
+)
 
 if TYPE_CHECKING:
 	from frappe.core.doctype.docfield.docfield import DocField
@@ -27,8 +28,6 @@ if TYPE_CHECKING:
 	from frappe.printing.doctype.print_settings.print_settings import PrintSettings
 
 no_cache = 1
-
-standard_format = "templates/print_formats/standard.html"
 
 
 class PrintContext(TypedDict):
@@ -65,9 +64,10 @@ def get_context(context) -> PrintContext:
 	if frappe.form_dict.doc:
 		doc = frappe.form_dict.doc
 	else:
-		doc = frappe.get_lazy_doc(frappe.form_dict.doctype, frappe.form_dict.name)
-
-	set_link_titles(doc)
+		doctype = frappe.form_dict.doctype
+		if frappe.db.exists("DocType", doctype, True) != doctype:
+			raise frappe.DoesNotExistError(doctype="DocType")
+		doc = frappe.get_lazy_doc(doctype, frappe.form_dict.name)
 
 	settings = frappe.parse_json(frappe.form_dict.settings)
 
@@ -78,14 +78,9 @@ def get_context(context) -> PrintContext:
 	print_format, standalone = resolve_print_format(
 		None, meta, frappe._dict(doctype=frappe.form_dict.doctype, name=frappe.form_dict.name)
 	)
-	legacy_weasyprint = uses_legacy_weasyprint(print_format)
-	if legacy_weasyprint:
-		standalone = False
 
 	print_format_name = getattr(print_format, "name", "Standard")
-	pdf_generator = frappe.form_dict.get(
-		"pdf_generator", getattr(print_format, "pdf_generator", "wkhtmltopdf")
-	)
+	pdf_generator = resolve_pdf_generator(print_format, frappe.form_dict.get("pdf_generator"))
 
 	context = {
 		"standalone": standalone,
@@ -100,24 +95,20 @@ def get_context(context) -> PrintContext:
 		"print_format": print_format_name,
 		"letterhead": letterhead,
 		"no_letterhead": frappe.form_dict.no_letterhead,
+		"no_action_banner": frappe.form_dict.no_action_banner,
 		"pdf_generator": pdf_generator,
 		"style": frappe.form_dict.style,
 		"settings": frappe.as_json(settings, indent=None) if settings else None,
 	}
 
-	if legacy_weasyprint:
-		from frappe.utils.weasyprint import get_html
+	if standalone:
+		validate_print_permission(doc)
 
-		body = get_html(
-			doctype=frappe.form_dict.doctype,
-			name=frappe.form_dict.name,
-			print_format=print_format,
-			letterhead=letterhead,
-		)
-		body += trigger_print_script
-	elif standalone:
+		from frappe.printing.layout import has_page_specific_zone
 		from frappe.utils.print_format_generator import get_html
 
+		context["print_from_pdf"] = has_page_specific_zone(getattr(print_format, "format_data", None))
+		context["open_pdf"] = context["print_from_pdf"] and cint(frappe.form_dict.trigger_print)
 		body = get_html(
 			doctype=frappe.form_dict.doctype,
 			name=frappe.form_dict.name,
@@ -126,8 +117,7 @@ def get_context(context) -> PrintContext:
 			letterhead=letterhead,
 			no_letterhead=frappe.form_dict.no_letterhead,
 			style=frappe.form_dict.style,
-			trigger_print=cint(frappe.form_dict.trigger_print),
-			# nosemgrep: frappe-semgrep-rules.rules.security.frappe-ssti
+			trigger_print=cint(frappe.form_dict.trigger_print) and not context["print_from_pdf"],
 			action_banner=frappe.render_template("templates/print_formats/print_action_banner.html", context),
 			settings=settings,
 			print_filename=context["print_filename"],
@@ -154,19 +144,16 @@ def get_context(context) -> PrintContext:
 	context.update(
 		{
 			"body": body,
-			"print_style": ""
-			if standalone
-			else get_print_style(
-				frappe.form_dict.style,
-				print_format,
-				overrides=get_allowed_print_settings_override(doc, settings),
-			),
+			"print_style": "" if standalone else get_print_style(frappe.form_dict.style, print_format),
 		}
 	)
 	return context
 
 
 def cast_client_values(document: "Document"):
+	"""A document posted from the form carries JSON types: dates as strings and
+	whole floats as ints. The PDF loads the same document from the database, so
+	the preview must see the same Python types or the two render differently."""
 	from frappe.model import table_fields
 	from frappe.utils.data import cast
 
@@ -181,7 +168,7 @@ def cast_client_values(document: "Document"):
 			messages = len(frappe.local.message_log)
 			try:
 				row.set(df.fieldname, cast(df.fieldtype, value))
-			except frappe.ValidationError:
+			except (frappe.ValidationError, ValueError):
 				del frappe.local.message_log[messages:]
 
 
@@ -189,31 +176,64 @@ def get_print_format_doc(
 	print_format_name: str, meta: "Meta", doc: "Document | None" = None
 ) -> "PrintFormat" | None:
 	"""Return print format document."""
-	from frappe.printing.doctype.print_format.print_format import can_print_with, check_print_format_roles
-
+	modules = frappe.get_hooks("document_print_format_modules")
 	requested = print_format_name or frappe.form_dict.format
+	if modules:
+		name = requested if requested and requested != "Standard" else meta.default_print_format
+		if name and frappe.db.exists("Print Format", name):
+			print_format = frappe.get_cached_doc("Print Format", name)
+			if (
+				print_format.module in modules
+				and print_format.doc_type == meta.name
+				and print_format.print_format_for in (None, "", "DocType")
+				and not print_format.disabled
+				and print_format.docstatus < 2
+			):
+				check_print_format_roles(print_format)
+				return print_format
+		frappe.throw(
+			_("No permitted print format is available for {0}.").format(_(meta.name)),
+			frappe.TemplateNotFoundError,
+		)
 	print_format_name = requested or meta.default_print_format or "Standard"
 
 	if print_format_name == "Standard":
 		return None
-	try:
-		print_format = frappe.get_doc("Print Format", print_format_name)
-	except frappe.DoesNotExistError:
-		# if old name, return standard!
+
+	def fetch(name):
+		try:
+			print_format = frappe.get_doc("Print Format", name)
+		except frappe.DoesNotExistError:
+			frappe.clear_last_message()
+			return None
+		if can_print_with(print_format):
+			return print_format
+		if name == requested and name != meta.default_print_format and not has_share_key(doc):
+			check_print_format_roles(print_format)
 		return None
-	if can_print_with(print_format):
+
+	# a renamed or deleted format — or a caller interpolating a missing name into
+	# the url — resolves to the doctype's default, like an omitted name does
+	if print_format := fetch(print_format_name):
 		return print_format
-	if print_format_name == requested and requested != meta.default_print_format and not has_share_key(doc):
-		check_print_format_roles(print_format)
-	return None
+	if meta.default_print_format in (None, "", "Standard", print_format_name):
+		return None
+	return fetch(meta.default_print_format)
 
 
 def resolve_print_format(
 	print_format_name: "str | None", meta: "Meta", doc: "Document | None" = None
-) -> tuple["PrintFormat | None", bool]:
-	"""Resolve a print format name to its document and whether it renders through
-	the builder renderer."""
-	print_format = get_print_format_doc(print_format_name, meta=meta, doc=doc)
+) -> tuple["PrintFormat", bool]:
+	"""Resolve a print format name to its document — falling back to the doctype's
+	default beta format — and whether it renders through the beta renderer."""
+	from frappe.printing.doctype.print_format.classic_converter import (
+		get_default_print_format,
+		uses_beta_renderer,
+	)
+
+	print_format = get_print_format_doc(print_format_name, meta=meta, doc=doc) or get_default_print_format(
+		meta.name
+	)
 	return print_format, uses_beta_renderer(print_format)
 
 
@@ -232,11 +252,10 @@ def get_rendered_template(
 	trigger_print: bool = False,
 	settings: dict | None = None,
 ) -> str:
-	if not frappe.flags.ignore_print_permissions:
-		validate_print_permission(doc)
+	validate_print_permission(doc)
 
 	print_settings = frappe.get_cached_doc("Print Settings").as_dict()
-	print_settings.update(settings or {})
+	print_settings.update(get_allowed_print_settings_override(doc, settings))
 
 	if isinstance(no_letterhead, str):
 		no_letterhead = cint(no_letterhead)
@@ -244,17 +263,9 @@ def get_rendered_template(
 	elif no_letterhead is None:
 		no_letterhead = not cint(print_settings.with_letterhead)
 
-	doc.flags.in_print = True
-	doc.flags.print_settings = print_settings
+	validate_print_for_docstatus(doc, print_settings)
 
-	if doc.meta.is_submittable:
-		if doc.docstatus.is_draft() and not cint(print_settings.allow_print_for_draft):
-			frappe.throw(_("Not allowed to print draft documents"), frappe.PermissionError)
-
-		if doc.docstatus.is_cancelled() and not cint(print_settings.allow_print_for_cancelled):
-			frappe.throw(_("Not allowed to print cancelled documents"), frappe.PermissionError)
-
-	doc.run_method("before_print", print_settings)
+	run_before_print(doc, print_settings)
 
 	if not hasattr(doc, "print_heading"):
 		doc.print_heading = None
@@ -265,52 +276,20 @@ def get_rendered_template(
 		meta = frappe.get_meta(doc.doctype)
 
 	jenv = frappe.get_jenv()
-	format_data, format_data_map = [], {}
 
-	# determine template
-	if print_format:
-		doc.print_section_headings = print_format.show_section_headings
-		doc.print_line_breaks = print_format.line_breaks
-		doc.align_labels_right = print_format.align_labels_right
-		doc.absolute_value = print_format.absolute_value
+	if not print_format:
+		frappe.throw(
+			_("Pass a print format, or use frappe.get_print() for the default print."),
+			frappe.TemplateNotFoundError,
+		)
 
-		def get_template_from_string():
-			return jenv.from_string(get_print_format(doc.doctype, print_format))
+	doc.flags.absolute_value = print_format.absolute_value
 
-		template = None
-		if hook_func := frappe.get_hooks("get_print_format_template"):
-			template = frappe.call(hook_func[-1], jenv=jenv, print_format=print_format)
-
-		if template:
-			pass
-		elif print_format.custom_format:
-			template = get_template_from_string()
-
-		elif is_classic_layout(print_format.format_data):
-			# set format data
-			format_data = json.loads(print_format.format_data)
-			for df in format_data:
-				format_data_map[df.get("fieldname")] = df
-				if "visible_columns" in df:
-					for _df in df.get("visible_columns"):
-						format_data_map[_df.get("fieldname")] = _df
-
-			doc.format_data_map = format_data_map
-
-			template = "standard"
-
-		elif print_format.standard == "Yes":
-			template = get_template_from_string()
-
-		else:
-			# fallback
-			template = "standard"
-
-	else:
-		template = "standard"
-
-	if template == "standard":
-		template = jenv.get_template(standard_format)
+	template = None
+	if hook_func := frappe.get_hooks("get_print_format_template"):
+		template = frappe.call(hook_func[-1], jenv=jenv, print_format=print_format)
+	if not template:
+		template = jenv.from_string(get_print_format(doc.doctype, print_format))
 
 	letter_head = frappe._dict(get_letter_head(doc, no_letterhead, letterhead) or {})
 
@@ -338,25 +317,16 @@ def get_rendered_template(
 				</script>
 			"""
 
-	convert_markdown(doc)
-
-	args = {}
-	# extract `print_heading_template` from the first field and remove it
-	if format_data and format_data[0].get("fieldname") == "print_heading_template":
-		args["print_heading_template"] = format_data.pop(0).get("options")
-
-	args.update(
-		{
-			"doc": doc,
-			"meta": frappe.get_meta(doc.doctype),
-			"layout": make_layout(doc, meta, format_data),
-			"no_letterhead": no_letterhead,
-			"trigger_print": cint(trigger_print),
-			"letter_head": letter_head.content,
-			"footer": letter_head.footer,
-			"print_settings": print_settings,
-		}
-	)
+	args = {
+		"doc": doc,
+		"meta": frappe.get_meta(doc.doctype),
+		"layout": make_layout(doc, meta),
+		"no_letterhead": no_letterhead,
+		"trigger_print": cint(trigger_print),
+		"letter_head": letter_head.content,
+		"footer": letter_head.footer,
+		"print_settings": print_settings,
+	}
 	hook_func = frappe.get_hooks("pdf_body_html")
 	html = frappe.get_attr(hook_func[-1])(jenv=jenv, template=template, print_format=print_format, args=args)
 
@@ -422,7 +392,7 @@ def convert_markdown(doc: "Document") -> None:
 				doc.set(field.fieldname, frappe.utils.sanitize_html(frappe.utils.md_to_html(value)))
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_html_and_style(
 	doc: str | dict,
 	name: str | None = None,
@@ -442,16 +412,8 @@ def get_html_and_style(
 		cast_client_values(document)
 
 	print_format, is_beta = resolve_print_format(print_format, document.meta)
-	set_link_titles(document)
 
-	if uses_legacy_weasyprint(print_format):
-		from frappe.utils.weasyprint import legacy_generator
-
-		validate_print(document)
-		html = legacy_generator(print_format, document, letterhead).get_html_preview()
-		if cint(trigger_print):
-			html += trigger_print_script
-	elif is_beta:
+	if is_beta:
 		from frappe.utils.print_format_generator import PrintFormatGenerator
 
 		validate_print(document)
@@ -478,62 +440,58 @@ def get_html_and_style(
 			frappe.clear_last_message()
 			html = None
 
-	overrides = get_allowed_print_settings_override(document, frappe.parse_json(settings))
-	print_style = get_print_style(style=style, print_format=print_format, overrides=overrides)
+	print_style = get_print_style(style=style, print_format=print_format)
 	return {
 		"html": html,
 		"style": print_style,
 		"page_style": None
 		if is_beta
-		else get_preview_page_css(print_format, overrides, f"<style>{print_style}</style>{cstr(html)}"),
+		else get_preview_page_css(print_format, f"<style>{print_style}</style>{cstr(html)}"),
 	}
 
 
-def get_preview_page_css(
-	print_format: "PrintFormat" | None = None, overrides: dict | None = None, html: str = ""
-) -> str:
+def get_preview_page_css(print_format: "PrintFormat" | None = None, html: str = "") -> str:
 	from bs4 import BeautifulSoup
 
 	from frappe.utils.pdf import get_print_format_styles
 	from frappe.utils.pdf_generator.browser import RECEIPT_WIDTHS
 	from frappe.utils.print_format_generator import page_size_mm
-	from frappe.utils.print_utils import convert_uom, parse_float_and_unit, resolve_pdf_generator
 
-	overrides = overrides or {}
-	css = (print_format and print_format.css) or ""
+	soup = BeautifulSoup(html, "html.parser")
 	page_options = {
 		style.name: style.value
-		for style in get_print_format_styles(BeautifulSoup(f"<style>{css}</style>{html}", "html.parser"))
+		for style in get_print_format_styles(soup)
 		if style.name in ("page-size", "orientation")
 		or (style.name in ("page-width", "page-height") and re.fullmatch(PAGE_LENGTH, style.value.strip()))
 		or (style.name in PAGE_MARGIN_SIDES and re.fullmatch(f"0|{PAGE_LENGTH}", style.value.strip()))
 	}
-	html_pdf = print_format and (print_format.pdf_generator or resolve_pdf_generator()) in (
-		"chrome",
-		"PlutoPrint",
-	)
-	paper_size = html_pdf and print_format.paper_size
+	paper_size = print_format and print_format.paper_size
 	if any(page_options.get(key) for key in ("page-size", "page-width", "page-height")):
 		paper_size = None
-	elif html_pdf and not paper_size:
+	elif not paper_size:
+		css = "".join(cstr(tag.string) for tag in soup.find_all("style"))
 		page_options = get_page_rule_size(css) | page_options
-	if overrides.get("pdf_page_size") or overrides.get("page_orientation") == "Landscape":
-		page_width, page_height = get_page_size_mm(overrides)
-	elif receipt_width := RECEIPT_WIDTHS.get(paper_size):
+	if receipt_width := RECEIPT_WIDTHS.get(paper_size):
 		page_width, page_height = parse_float_and_unit(receipt_width)["value"], 0
 	elif paper_size:
-		page_width, page_height = page_size_mm({"pdf_page_size": paper_size})
+		page_width, page_height = page_size_mm(
+			{
+				"pdf_page_size": paper_size,
+				"pdf_page_width": print_format.paper_width,
+				"pdf_page_height": print_format.paper_height,
+			}
+		)
 	elif page_options.get("page-width") and page_options.get("page-height"):
 		page_width, page_height = (
 			convert_uom(length["value"], length["unit"], "mm", only_number=True)
 			for length in (parse_float_and_unit(page_options[key]) for key in ("page-width", "page-height"))
 		)
-	elif page_options.get("page-size"):
-		page_width, page_height = page_size_mm(
-			frappe.get_cached_doc("Print Settings").as_dict() | {"pdf_page_size": page_options["page-size"]}
-		)
 	else:
-		page_width, page_height = get_page_size_mm(overrides)
+		page_width, page_height = page_size_mm(
+			{"pdf_page_size": page_options["page-size"]}
+			if page_options.get("page-size")
+			else frappe.get_cached_doc("Print Settings")
+		)
 	if cstr(page_options.get("orientation")).lower() == "landscape" and page_width < page_height:
 		page_width, page_height = page_height, page_width
 	return frappe.get_template("templates/print_formats/preview_page.css").render(
@@ -545,7 +503,7 @@ def get_preview_page_css(
 	)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_rendered_raw_commands(
 	doc: str | dict, name: str | None = None, print_format: str | None = None
 ) -> dict:
@@ -570,8 +528,8 @@ def get_rendered_raw_commands(
 
 
 def get_allowed_print_settings_override(doc: "Document", settings: dict | None) -> dict:
-	"""Keep only the Print Settings a caller may override: the doctype's own print
-	toggles, never flags like allow_print_for_draft that the docstatus guard reads."""
+	"""Keep only the Print Settings a caller may override: the doctype's own print toggles,
+	never unrelated flags like allow_print_for_draft that the docstatus guard reads."""
 	if not settings:
 		return {}
 	doc_settings = set(doc.get_print_settings() or []) if hasattr(doc, "get_print_settings") else set()
@@ -592,7 +550,9 @@ def get_allowed_print_settings_override(doc: "Document", settings: dict | None) 
 
 
 def validate_print_for_docstatus(doc: "Document", print_settings: dict | None = None) -> None:
-	"""Block printing draft/cancelled submittable documents unless Print Settings allow it."""
+	"""Block printing draft/cancelled submittable documents unless Print Settings allow it.
+
+	Enforced for every renderer (legacy templates and the new builder renderer)."""
 	if not doc.meta.is_submittable:
 		return
 
@@ -620,6 +580,15 @@ def validate_print_permission(doc: "Document") -> None:
 	if (key := frappe.form_dict.key) and isinstance(key, str) and validate_key(key, doc) is not False:
 		return
 
+	for wf_name in frappe.get_all(
+		"Web Form",
+		filters={"doc_type": doc.doctype, "allow_print": 1, "published": 1},
+		pluck="name",
+	):
+		wf = frappe.get_lazy_doc("Web Form", wf_name)
+		if wf.has_web_form_permission(doc.doctype, doc.name):
+			return
+
 	doc._handle_permission_failure("print")
 
 
@@ -630,7 +599,10 @@ def validate_print(doc: "Document", print_settings: dict | None = None) -> None:
 
 
 def run_before_print(doc: "Document", print_settings: dict) -> None:
-	"""Prepare Link titles and markdown values and fire the document's ``before_print`` hook."""
+	"""Prepare Link titles and markdown values and fire the document's ``before_print`` hook.
+
+	Shared by the legacy template renderer and the builder generator so both
+	prepare the document the same way before rendering."""
 	doc.flags.in_print = True
 	doc.flags.print_settings = print_settings
 	set_link_titles(doc)
@@ -679,7 +651,7 @@ def get_letter_head(doc: "Document", no_letterhead: bool, letterhead: str | None
 		return (
 			frappe.db.get_value(
 				"Letter Head",
-				{"is_default": 1},
+				{"is_default": 1, "letter_head_for": "DocType"},
 				["content", "footer", "header_script", "footer_script", "custom_css"],
 				as_dict=True,
 			)
@@ -713,13 +685,21 @@ def get_print_format(doctype: str, print_format: "PrintFormat") -> str:
 	frappe.throw(_("No template found at path: {0}").format(path), frappe.TemplateNotFoundError)
 
 
-def make_layout(doc: "Document", meta: "Meta", format_data=None) -> list:
-	"""Builds a hierarchical layout object from the fields list to be rendered
-	by `standard.html`
+def is_visible(df: "DocField", doc: "Document") -> bool:
+	"""Return True if docfield is visible in print layout and does not have print_hide set."""
+	if df.fieldtype in ("Section Break", "Column Break", "Button"):
+		return False
 
-	:param doc: Document to be rendered.
-	:param meta: Document meta object (doctype).
-	:param format_data: Fields sequence and properties defined by Print Format Builder."""
+	if (df.permlevel or 0) > 0 and not doc.has_permlevel_access_to(df.fieldname, df):
+		return False
+
+	return not doc.is_print_hide(df.fieldname, df)
+
+
+def make_layout(doc: "Document", meta: "Meta") -> list:
+	"""Build a hierarchical (pages → sections → columns → fields) layout from the
+	doctype fields, consumed by server-side print templates via the `layout` arg
+	and by `standard_macros.html`."""
 	layout, page = [], []
 	layout.append(page)
 
@@ -731,21 +711,8 @@ def make_layout(doc: "Document", meta: "Meta", format_data=None) -> list:
 		if not page[-1]["columns"]:
 			page[-1]["columns"].append({"fields": []})
 
-	for df in format_data or meta.fields:
-		if format_data:
-			# embellish df with original properties
-			df = frappe._dict(df)
-			if df.fieldname:
-				original = meta.get_field(df.fieldname)
-				if original:
-					newdf = original.as_dict()
-					newdf.hide_in_print_layout = original.get("hide_in_print_layout")
-					newdf.update(df)
-					df = newdf
-
-			df.print_hide = 0
-
-		if df.fieldtype == "Section Break" or page == []:
+	for df in meta.fields:
+		if df.fieldtype in ("Section Break", "Tab Break") or page == []:
 			if len(page) > 1:
 				if not page[-1]["has_data"]:
 					# truncate last section if empty
@@ -805,17 +772,6 @@ def make_layout(doc: "Document", meta: "Meta", format_data=None) -> list:
 	return layout
 
 
-def is_visible(df: "DocField", doc: "Document") -> bool:
-	"""Return True if docfield is visible in print layout and does not have print_hide set."""
-	if df.fieldtype in ("Section Break", "Column Break", "Button"):
-		return False
-
-	if (df.permlevel or 0) > 0 and not doc.has_permlevel_access_to(df.fieldname, df):
-		return False
-
-	return not doc.is_print_hide(df.fieldname, df)
-
-
 def has_value(df: "DocField", doc: "Document") -> bool:
 	"""Return True if given docfield (`df`) has some value in the given document (`doc`)."""
 	value = doc.get(df.fieldname)
@@ -835,14 +791,9 @@ def has_value(df: "DocField", doc: "Document") -> bool:
 
 
 def get_print_style(
-	style: str | None = None,
-	print_format: "PrintFormat" | None = None,
-	for_legacy: bool = False,
-	overrides: dict | None = None,
+	style: str | None = None, print_format: "PrintFormat" | None = None, for_legacy: bool = False
 ) -> str:
 	print_settings = frappe.get_cached_doc("Print Settings")
-	overrides = overrides or {}
-	font = overrides.get("print_font")
 
 	if not style:
 		style = print_settings.print_style or ""
@@ -860,11 +811,7 @@ def get_print_style(
 	if style_css:
 		css = css + "\n" + style_css
 
-	if font:
-		font_url = f"https://fonts.googleapis.com/css?family={font.replace(' ', '+')}:400,500,600,700"
-		css += f'\n@import url("{font_url}");'
-		css += f"\n.print-format, .print-format :is(div, span, td, th, h1, h2, h3, h4) {{ font-family: {font}, sans-serif; }}"
-
+	# after the Print Style, so a style that sets its own size does not win over the setting
 	if flt(print_settings.font_size):
 		css = css + f"\n.print-format {{ font-size: {flt(print_settings.font_size)}pt; }}"
 
@@ -878,35 +825,14 @@ def get_print_style(
 	if print_format and print_format.css:
 		css += "\n\n" + print_format.css
 
-	if overrides.get("pdf_page_size") or overrides.get("page_orientation") == "Landscape":
-		width, height = get_page_size_mm(overrides)
-		css += f"\n.print-format {{ page-size: Custom; page-width: {width}mm; page-height: {height}mm; }}"
-		css += f"\n@page {{ size: {width}mm {height}mm; }}"
-
 	return css
 
 
-def get_page_size_mm(overrides: dict | None = None) -> tuple[float, float]:
-	from frappe.utils.print_format_generator import page_size_mm
-
-	page_settings = frappe.get_cached_doc("Print Settings").as_dict() | (overrides or {})
-	width, height = page_size_mm(page_settings)
-	if page_settings.get("pdf_page_size") != "Custom":
-		width, height = sorted((width, height))
-	if page_settings.get("page_orientation") == "Landscape":
-		width, height = height, width
-	return width, height
-
-
 def get_page_margin(print_format: "PrintFormat" | None = None, page_options: dict | None = None) -> str:
-	from frappe.utils.print_utils import resolve_pdf_generator
-
-	if not print_format:
+	if not print_format or resolve_pdf_generator(print_format) not in HTML_PDF_GENERATORS:
 		return " ".join(["15mm"] * 4)
 
-	html_pdf = (print_format.pdf_generator or resolve_pdf_generator()) in ("chrome", "PlutoPrint")
-	page_rule_margins = get_page_rule_margins(print_format.css) if html_pdf and print_format.css else {}
-	# wkhtmltopdf ignores @page, but like the HTML generators it reads the .print-format margins
+	page_rule_margins = get_page_rule_margins(print_format.css) if print_format.css else {}
 	print_format_margins = {
 		side: value for side, value in (page_options or {}).items() if side in PAGE_MARGIN_SIDES
 	}
