@@ -14,7 +14,6 @@
   "column_break_4",
   "disabled",
   "is_custom",
-  "is_workflow_permission",
   "desk_access",
   "two_factor_auth",
   "role_profiles_section",
@@ -69,13 +68,6 @@
    "fieldtype": "Check",
    "in_list_view": 1,
    "label": "Is Custom"
-  },
-  {
-   "fieldname": "is_workflow_permission",
-   "fieldtype": "Check",
-   "label": "Workflow Permission",
-   "default": "0",
-   "description": "Managed through workflow permissions; excluded from general role selection."
   },
   {
    "default": "1",
@@ -155,7 +147,7 @@
  "idx": 1,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-09-22 00:15:00.000000",
+ "modified": "2026-08-21 23:24:24.285309",
  "modified_by": "Administrator",
  "module": "Core",
  "name": "Role",

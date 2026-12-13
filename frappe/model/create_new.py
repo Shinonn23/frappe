@@ -50,8 +50,11 @@ def make_new_doc(doctype):
 def set_user_and_static_default_values(doc):
 	user_permissions = get_user_permissions()
 	defaults = frappe.defaults.get_defaults()
+	manual_links = frappe.get_hooks("manual_entry_link_doctypes")
 
 	for df in doc.meta.get("fields"):
+		if df.fieldtype == "Link" and df.options in manual_links:
+			continue
 		if df.fieldtype in data_fieldtypes:
 			# user permissions for link options
 			doctype_user_permissions = user_permissions.get(df.options, [])
@@ -135,8 +138,11 @@ def validate_value_via_user_permissions(df, doctype_user_permissions, allowed_re
 def set_dynamic_default_values(doc, parent_doc, parentfield):
 	# these values should not be cached
 	user_permissions = get_user_permissions()
+	manual_links = frappe.get_hooks("manual_entry_link_doctypes")
 
 	for df in frappe.get_meta(doc["doctype"]).get("fields"):
+		if df.fieldtype == "Link" and df.options in manual_links:
+			continue
 		if df.get("default"):
 			if cstr(df.default).startswith(":"):
 				default_value = get_default_based_on_another_field(df, user_permissions, parent_doc)
