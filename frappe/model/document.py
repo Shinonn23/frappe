@@ -3908,8 +3908,9 @@ def copy_doc(doc: "Document", ignore_no_copy: bool = True) -> "Document":
 	from types import MappingProxyType
 
 	def remove_no_copy_fields(d):
-		for df in d.meta.get("fields", {"no_copy": 1}):
-			if hasattr(d, df.fieldname):
+		manual_links = frappe.get_hooks("manual_entry_link_doctypes")
+		for df in d.meta.get("fields"):
+			if df.no_copy or (df.fieldtype == "Link" and df.options in manual_links):
 				d.set(df.fieldname, None)
 
 	fields_to_clear = ["name", "owner", "creation", "modified", "modified_by"]
