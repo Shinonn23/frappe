@@ -129,6 +129,9 @@ $.extend(frappe.model, {
 	},
 
 	get_default_value: function (df, doc, parent_doc) {
+		if (df.fieldtype === "Link" && frappe.boot.manual_entry_link_doctypes?.includes(df.options)) {
+			return;
+		}
 		var user_default = "";
 		var user_permissions = frappe.defaults.get_user_permissions();
 		let allowed_records = [];
@@ -288,7 +291,9 @@ $.extend(frappe.model, {
 
 			const is_internal_field = key.substring(0, 2) === "__";
 			const is_blocked_field = no_copy_list.includes(key);
-			const is_no_copy = !from_amend && df && cint(df.no_copy) == 1;
+			const is_manual_link =
+				df?.fieldtype === "Link" && frappe.boot.manual_entry_link_doctypes?.includes(df.options);
+			const is_no_copy = !from_amend && df && (cint(df.no_copy) === 1 || is_manual_link);
 			const is_password = df && df.fieldtype === "Password";
 
 			if (df && !is_internal_field && !is_blocked_field && !is_no_copy && !is_password) {

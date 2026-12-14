@@ -1,11 +1,10 @@
-"""Offline tests for the native editors' provider boundary and managed role metadata."""
+"""Offline tests for form layouts and the standard permission manager."""
 
 import unittest
 from unittest.mock import MagicMock, patch
 
 import frappe
-from frappe.core.doctype.role_profile import role_profile
-from frappe.core.doctype.user import user
+from frappe.core.page.permission_manager import permission_manager
 from frappe.model.meta import Meta
 
 
@@ -33,65 +32,32 @@ class TestCustomLayoutOrder(unittest.TestCase):
 				)
 
 
-class TestPermissionProviders(unittest.TestCase):
-	def test_no_provider_keeps_native_forms_available(self):
-		with patch.object(frappe, "get_hooks", return_value=[]):
-			self.assertIsNone(role_profile.get_permission_catalog("Profile"))
-			self.assertIsNone(role_profile.get_user_permissions("user"))
-
-	def test_document_access_is_checked_before_calling_provider(self):
-		doc = MagicMock()
-		doc.check_permission.side_effect = frappe.PermissionError
+class TestPermissionActivityLog(unittest.TestCase):
+	def test_requires_system_manager_before_reading_the_log(self):
 		with (
-			patch.object(frappe, "get_hooks", return_value=["app.provider"]),
-			patch.object(frappe, "get_doc", return_value=doc),
-			patch.object(frappe, "get_attr") as resolve,
+			patch.object(frappe, "only_for", side_effect=frappe.PermissionError) as check,
+			patch.object(frappe, "get_all") as read,
+			self.assertRaises(frappe.PermissionError),
 		):
-			with self.assertRaises(frappe.PermissionError):
-				role_profile.get_permission_catalog("Profile")
-			with self.assertRaises(frappe.PermissionError):
-				role_profile.get_user_permissions("user")
-		resolve.assert_not_called()
+			permission_manager.get_permission_logs("Role Profile")
+		check.assert_called_once_with("System Manager")
+		read.assert_not_called()
 
-	def test_provider_result_and_arguments_are_preserved(self):
-		provider = MagicMock(return_value={"steps": []})
+	def test_filters_the_log_and_reads_json_or_legacy_text(self):
+		rows = [
+			frappe._dict(creation="today", changes='{"to":{"read":1}}'),
+			frappe._dict(creation="yesterday", changes="legacy"),
+		]
 		with (
-			patch.object(frappe, "get_hooks", return_value=["app.provider"]),
-			patch.object(frappe, "get_doc") as doc,
-			patch.object(frappe, "get_attr", return_value=provider),
+			patch.object(frappe, "only_for"),
+			patch.object(frappe, "get_all", return_value=rows) as read,
 		):
-			self.assertEqual(role_profile.get_permission_catalog("Profile"), {"steps": []})
-			doc.return_value.check_permission.assert_called_once_with("read")
-		provider.assert_called_once_with(profile="Profile")
-
-	def test_workflow_classification_does_not_change_the_all_roles_api(self):
-		with (
-			patch.object(user, "get_all_roles", return_value=["Sales User", "Workflow Role"]),
-			patch.object(frappe, "get_all", return_value=["Workflow Role"]),
-		):
-			self.assertEqual(
-				user.get_role_editor_data(), {"roles": ["Sales User"], "managed_roles": ["Workflow Role"]}
-			)
-
-	def test_user_summary_adds_native_implicit_role_metadata_without_mutating_provider_data(self):
-		payload = {"roles": [{"role": "All"}, {"role": "Sales User"}]}
-		provider = MagicMock(return_value=payload)
-		with (
-			patch.object(frappe, "get_hooks", return_value=["app.provider"]),
-			patch.object(frappe, "get_doc") as doc,
-			patch.object(frappe, "get_attr", return_value=provider),
-		):
-			result = role_profile.get_user_permissions("user")
-			doc.return_value.check_permission.assert_called_once_with("read")
-		self.assertIn("All", result["implicit_roles"])
-		self.assertEqual(result["roles"], payload["roles"])
-		self.assertNotIn("implicit_roles", payload)
-		provider.assert_called_once_with(user="user")
-
-	def test_absent_authorized_user_provider_keeps_native_editor_available(self):
-		with (
-			patch.object(frappe, "get_hooks", return_value=["app.provider"]),
-			patch.object(frappe, "get_doc"),
-			patch.object(frappe, "get_attr", return_value=MagicMock(return_value=None)),
-		):
-			self.assertIsNone(role_profile.get_user_permissions("user"))
+			logs = permission_manager.get_permission_logs("Role Profile", limit=2)
+		self.assertEqual(read.call_args.args, ("Permission Log",))
+		self.assertEqual(
+			read.call_args.kwargs["filters"], {"for_doctype": "DocType", "for_document": "Role Profile"}
+		)
+		self.assertEqual(read.call_args.kwargs["limit"], 2)
+		self.assertEqual(logs[0].changed_at, "today")
+		self.assertEqual(logs[0].changes, {"to": {"read": 1}})
+		self.assertEqual(logs[1].changes, "legacy")
