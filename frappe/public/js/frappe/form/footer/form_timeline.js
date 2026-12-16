@@ -164,13 +164,13 @@ class FormTimeline extends BaseTimeline {
 		this.timeline_items.push(this.get_modified_message());
 		this.timeline_items.push(...this.get_communication_timeline_contents());
 		this.timeline_items.push(...this.get_comment_timeline_contents());
+		this.timeline_items.push(...this.get_custom_timeline_contents());
 		if (!this.only_communication) {
 			this.timeline_items.push(...this.get_view_timeline_contents());
 			this.timeline_items.push(...this.get_version_timeline_contents());
 			this.timeline_items.push(...this.get_share_timeline_contents());
 			this.timeline_items.push(...this.get_workflow_timeline_contents());
 			this.timeline_items.push(...this.get_like_timeline_contents());
-			this.timeline_items.push(...this.get_custom_timeline_contents());
 			this.timeline_items.push(...this.get_assignment_timeline_contents());
 			this.timeline_items.push(...this.get_attachment_timeline_contents());
 			this.timeline_items.push(...this.get_info_timeline_contents());
@@ -498,6 +498,7 @@ class FormTimeline extends BaseTimeline {
 	get_custom_timeline_contents() {
 		let custom_timeline_contents = [];
 		(this.doc_info.additional_timeline_content || []).forEach((custom_item) => {
+			if (this.only_communication && !custom_item.show_in_communication) return;
 			if (custom_item.timeline_badge) {
 				custom_timeline_contents.push({
 					timeline_badge: custom_item.timeline_badge,
