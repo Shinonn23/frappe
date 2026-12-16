@@ -19,6 +19,7 @@ from frappe.flow.lib.tool import Pending, Tool, ToolContext, tool
 from frappe.flow.utils.safe_exec import safe_exec
 from frappe.handler import run_server_script
 from frappe.model.base_document import get_controller
+from frappe.model.docstatus import DocStatus
 from frappe.model.document import Document
 from frappe.query_builder.functions import Count
 
@@ -783,7 +784,16 @@ def _doc_actions(doc: Any, meta: Any) -> dict[str, Any]:
 	"""Actions the current user can run on this record: lifecycle, workflow, methods."""
 	lifecycle: list[str] = []
 	if getattr(meta, "is_submittable", 0):
-		lifecycle.append(_LIFECYCLE_BY_DOCSTATUS.get(int(doc.docstatus)))
+		action = _LIFECYCLE_BY_DOCSTATUS.get(int(doc.docstatus))
+		if action == "amend" and not (
+			meta.has_field("amended_from")
+			and doc.has_permission("amend")
+			and frappe.has_permission(doc.doctype, "create")
+			and not frappe.db.exists(doc.doctype, {"amended_from": doc.name})
+		):
+			action = None
+		if action:
+			lifecycle.append(action)
 	if int(doc.docstatus) != 1 and frappe.has_permission(doc.doctype, "delete", doc.name):
 		lifecycle.append("delete")
 	if getattr(meta, "allow_rename", 0):
@@ -833,8 +843,31 @@ def _resolve_method(doc: Any, action: str) -> Any:
 	return None
 
 
+def _amendment_draft(doc: Document) -> Document:
+	"""Mirror Desk's Amend action before validation, including the active workflow's first state."""
+	amended = frappe.copy_doc(doc)
+	amended.amended_from = doc.name
+	amended.docstatus = DocStatus.DRAFT
+	amended.set_docstatus()
+	if doc.meta.has_field("cancel_reason"):
+		amended.cancel_reason = None
+	if doc.meta.has_field("amendment_date"):
+		amended.amendment_date = frappe.utils.today()
+	if amended.get("status") == "Cancelled" and (field := doc.meta.get_field("status")):
+		if "Draft" in (field.options or "").splitlines():
+			amended.status = "Draft"
+
+	if workflow_name := doc.meta.get_workflow():
+		workflow = frappe.get_cached_doc("Workflow", workflow_name)
+		if not workflow.states or str(workflow.states[0].doc_status) != "0":
+			frappe.throw(_("The workflow must start in a draft state to amend this document."))
+		amended.set(workflow.workflow_state_field, workflow.states[0].state)
+
+	return amended
+
+
 def _apply_action(doctype: str, name: str, action: str, args: dict[str, Any]) -> Any:
-	doc = frappe.get_doc(doctype, name, check_permission=True)
+	doc = frappe.get_doc(doctype, name, check_permission=True, for_update=action == "amend")
 	if action == "submit":
 		doc.submit()
 		return {"name": doc.name, "docstatus": int(doc.docstatus)}
@@ -842,8 +875,13 @@ def _apply_action(doctype: str, name: str, action: str, args: dict[str, Any]) ->
 		doc.cancel()
 		return {"name": doc.name, "docstatus": int(doc.docstatus)}
 	if action == "amend":
-		amended = frappe.copy_doc(doc)
-		amended.amended_from = doc.name
+		doc.check_permission("amend")
+		if not doc.meta.is_submittable or not doc.meta.has_field("amended_from") or doc.docstatus != 2:
+			frappe.throw(_("Only cancelled, amendable documents can be amended."))
+		# Recheck under the source lock even when describe ran before another user amended it.
+		if frappe.db.get_value(doctype, {"amended_from": doc.name}, for_update=True):
+			frappe.throw(_("This document has already been amended."))
+		amended = _amendment_draft(doc)
 		amended.insert()
 		return {"name": amended.name}
 	if action in _workflow_actions(doc):

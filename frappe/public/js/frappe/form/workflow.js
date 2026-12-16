@@ -17,42 +17,30 @@ frappe.ui.form.States = class FormStates {
 		});
 	}
 
-	setup_help() {
-		var me = this;
+	setup_help(actions) {
 		this.frm.page.add_action_item(
 			__("Help"),
-			function () {
-				frappe.workflow.setup(me.frm.doctype);
-				var state = me.get_state();
-				var d = new frappe.ui.Dialog({
-					title: "Workflow: " + frappe.workflow.workflows[me.frm.doctype].name,
+			() => {
+				const { doctype } = this.frm;
+				const state = this.get_state();
+				const escape = frappe.utils.escape_html;
+				const bold = frappe.utils.bold;
+				const dialog = new frappe.ui.Dialog({
+					title: __("Workflow") + " · " + escape(frappe.workflow.workflows[doctype].name),
 				});
-
-				frappe.workflow.get_transitions(me.frm.doc).then((transitions) => {
-					const next_actions =
-						$.map(
-							transitions,
-							(d) => `${frappe.utils.bold(d.action)} ${__("by Role")} ${d.allowed}`
-						).join(", ") || __("None: End of Workflow").bold();
-
-					const document_editable_by = frappe.workflow
-						.get_document_state_roles(me.frm.doctype, state)
-						.map((role) => frappe.utils.bold(role))
-						.join(", ");
-
-					$(d.body)
-						.html(
-							`
-					<p>${__("Current status")}: ${frappe.utils.bold(state)}</p>
-					<p>${__("Document is only editable by users with role")}: ${document_editable_by}</p>
-					<p>${__("Next actions")}: ${next_actions}</p>
-					<p>${__("{0}: Other permission rules may also apply", [__("Note").bold()])}</p>
-				`
-						)
-						.css({ padding: "15px" });
-
-					d.show();
-				});
+				const next_actions = actions.map(({ row, roles }) =>
+					[bold(__(row.action)), __("by Role"), [...roles].map(escape).join(", ")].join(" ")
+				);
+				const editors = frappe.workflow.get_document_state_roles(doctype, state);
+				$(dialog.body)
+					.html(`
+						<p>${__("Current status")}: ${bold(__(state))}</p>
+						<p>${__("Document is only editable by users with role")}: ${[...new Set(editors)].map(bold).join(", ")}</p>
+						<p>${__("Next actions")}: ${next_actions.join("<br>")}</p>
+						<p>${__("{0}: Other permission rules may also apply", [bold(__("Note"))])}</p>
+					`)
+					.css({ padding: "15px" });
+				dialog.show();
 			},
 			true
 		);
@@ -62,6 +50,7 @@ frappe.ui.form.States = class FormStates {
 		// always drop the previous doc's actions first — a doc with no
 		// workflow_state (it predates the workflow) never reaches
 		// show_actions, and would otherwise keep showing them
+		this.action_request = null;
 		this.frm.page.clear_actions_menu();
 
 		// hide if its not yet saved
@@ -80,7 +69,6 @@ frappe.ui.form.States = class FormStates {
 	}
 
 	show_actions() {
-		var added = false;
 		var me = this;
 
 		// if the loaded doc is dirty, don't show workflow buttons
@@ -104,18 +92,27 @@ frappe.ui.form.States = class FormStates {
 		// refresh() already cleared the menu synchronously; guard the async
 		// re-fill against the user having navigated to another doc meanwhile
 		const docname = this.frm.doc.name;
-		frappe.workflow.get_transitions(this.frm.doc).then((transitions) => {
-			if (this.frm.doc.name !== docname) return;
-			transitions.forEach((d) => {
-				if (frappe.user_roles.includes(d.allowed) && has_approval_access(d)) {
-					added = true;
-					me.frm.page.add_action_item(__(d.action), () =>
-						me.handle_workflow_action(d, { confirm: true })
-					);
-				}
-			});
+		const request = (this.action_request = frappe.workflow.get_transitions(this.frm.doc));
+		request.then((transitions) => {
+			if (request !== this.action_request || this.frm.doc.name !== docname || this.frm.doc.__unsaved) {
+				return;
+			}
+			// The server resolves the last matching role for each action before checking ownership.
+			const actions = new Map();
+			for (const row of transitions) {
+				if (!frappe.user_roles.includes(row.allowed)) continue;
+				const roles = actions.get(row.action)?.roles || new Set();
+				roles.add(row.allowed);
+				actions.set(row.action, { row, roles });
+			}
+			const available = [...actions.values()].filter(({ row }) => has_approval_access(row));
+			for (const { row } of available) {
+				this.frm.page.add_action_item(__(row.action), () =>
+					this.handle_workflow_action(row, { confirm: true })
+				);
+			}
 
-			this.setup_btn(added);
+			this.setup_btn(available);
 		});
 	}
 
@@ -133,7 +130,7 @@ frappe.ui.form.States = class FormStates {
 			if (!extra?.confirmed && confirm && frappe.workflow.workflows[frm.doctype]?.enable_action_confirmation) {
 				const confirmed = await new Promise((resolve) => {
 					frappe.confirm(
-						__("Are you sure you want to {0}?", [transition.action]),
+						__("Are you sure you want to {0}?", [__(transition.action)]),
 						() => resolve(true),
 						() => resolve(false)
 					);
@@ -170,12 +167,12 @@ frappe.ui.form.States = class FormStates {
 		}
 	}
 
-	setup_btn(action_added) {
-		if (action_added) {
+	setup_btn(actions) {
+		if (actions.length) {
 			this.frm.page.btn_primary.addClass("hide");
 			this.frm.page.btn_secondary.addClass("hide");
 			this.frm.toolbar.current_status = "";
-			this.setup_help();
+			this.setup_help(actions);
 		}
 	}
 

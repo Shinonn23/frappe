@@ -43,7 +43,10 @@ def get_workflow_name(doctype):
 
 @frappe.whitelist()
 def get_transitions(
-	doc: Document | str | dict, workflow: Workflow | None = None, raise_exception: bool = False
+	doc: Document | str | dict,
+	workflow: Workflow | None = None,
+	raise_exception: bool = False,
+	for_menu: bool = False,
 ) -> list[dict]:
 	"""Return list of possible transitions for the given doc"""
 	from frappe.model.document import Document
@@ -88,7 +91,29 @@ def get_transitions(
 			if not transitions:
 				break
 
+	if for_menu and transitions:
+		return _menu_transitions(doc, workflow, transitions)
 	return transitions
+
+
+def _menu_transitions(doc, workflow, transitions):
+	"""A specific command can replace a general one only when both are allowed and lead to the same state."""
+	preferences = frappe.get_hooks("workflow_menu_preferences", {}).get(workflow.name, {})
+	# Preserve all matching roles for Help. The last matching row controls each action at execution.
+	rows = {t.get("action"): t for t in transitions}
+	allowed = {
+		action: row for action, row in rows.items() if has_approval_access(frappe.session.user, doc, row)
+	}
+	hidden = {
+		action
+		for action, alternatives in preferences.items()
+		if action in allowed
+		and any(
+			other in allowed and allowed[other].get("next_state") == allowed[action].get("next_state")
+			for other in alternatives
+		)
+	}
+	return [t for t in transitions if t.get("action") in allowed and t.get("action") not in hidden]
 
 
 def get_workflow_safe_globals():
@@ -439,27 +464,28 @@ def print_workflow_log(messages, title, doctype, indicator):
 
 @frappe.whitelist()
 def get_common_transition_actions(docs: str | list[dict[str, Any]], doctype: str):
-	common_actions = []
+	"""One action per name, in first-document order, available for every selected document."""
 	if isinstance(docs, str):
 		docs = json.loads(docs)
-	try:
-		for i, doc in enumerate(docs, 1):
-			if not doc.get("doctype"):
-				doc["doctype"] = doctype
-			actions = [
-				t.get("action")
-				for t in get_transitions(doc, raise_exception=True)
-				if has_approval_access(frappe.session.user, doc, t)
-			]
-			if not actions:
-				return []
-			common_actions = actions if i == 1 else set(common_actions).intersection(actions)
-			if not common_actions:
-				return []
-	except WorkflowStateError:
-		pass
-
-	return list(common_actions)
+	common = None
+	for doc in docs:
+		if not doc.get("doctype"):
+			doc["doctype"] = doctype
+		try:
+			# apply_workflow resolves a repeated action to the last matching transition.
+			transitions = {t["action"]: t for t in get_transitions(doc, raise_exception=True, for_menu=True)}
+		except WorkflowStateError:
+			return []
+		if common is None:
+			common = list(transitions)
+		common = [
+			action
+			for action in common
+			if action in transitions and has_approval_access(frappe.session.user, doc, transitions[action])
+		]
+		if not common:
+			return []
+	return common or []
 
 
 def show_progress(docnames, message, i, description):
