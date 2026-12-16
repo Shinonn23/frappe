@@ -38,7 +38,7 @@ frappe.workflow = {
 	},
 	get_transitions: function (doc) {
 		frappe.workflow.setup(doc.doctype);
-		return frappe.xcall("frappe.model.workflow.get_transitions", { doc: doc });
+		return frappe.xcall("frappe.model.workflow.get_transitions", { doc, for_menu: true });
 	},
 	get_document_state_roles: function (doctype, state) {
 		frappe.workflow.setup(doctype);
@@ -89,9 +89,6 @@ frappe.workflow = {
 		return frappe.workflow.workflows[doctype].transitions || [];
 	},
 	get_all_transition_actions(doctype) {
-		const transitions = this.get_all_transitions(doctype);
-		return transitions.map((transition) => {
-			return transition.action;
-		});
+		return [...new Set(this.get_all_transitions(doctype).map((row) => row.action))];
 	},
 };
