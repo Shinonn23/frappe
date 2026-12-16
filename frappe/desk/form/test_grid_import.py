@@ -1,7 +1,9 @@
 # Copyright (c) 2026, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
 import base64
+import csv
 import datetime
+import io
 import json
 from unittest.mock import patch
 
@@ -9,7 +11,6 @@ import frappe
 from frappe.core.doctype.user_permission.test_user_permission import create_user
 from frappe.desk.form.grid_import import (
 	MAX_IMPORT_ROWS,
-	MAX_TEMPLATE_ROWS,
 	GridImportRow,
 	download_template,
 	get_column_map,
@@ -20,7 +21,7 @@ from frappe.desk.form.grid_import import (
 )
 from frappe.tests import IntegrationTestCase
 from frappe.utils import format_datetime
-from frappe.utils.xlsxutils import make_xlsx
+from frappe.utils.xlsxutils import make_xlsx, read_xlsx_file_from_attached_file
 
 USER = "grid-import@example.com"
 HEADER = ["ID", "Number (phone)"]
@@ -83,15 +84,16 @@ class TestGridImport(IntegrationTestCase):
 		with self.assertRaises(frappe.ValidationError):
 			download_template("Contact", "Numbers", json.dumps([HEADER]), "PDF", docname=self.contact)
 
-	def test_download_allows_the_full_row_limit(self):
-		rows = [["Number"], *([["1"]] * MAX_TEMPLATE_ROWS)]
-		download_template("Contact", "Numbers", json.dumps(rows), docname=self.contact)
-		self.assertEqual(frappe.response["type"], "binary")
+	def test_download_exports_more_than_10000_data_rows(self):
+		rows = [["Number"], *([["1"]] * 10_000), ["10001"]]
+		data = json.dumps(rows)
 
-	def test_download_rejects_oversized_template(self):
-		rows = [["Number"], *([["1"]] * (MAX_TEMPLATE_ROWS + 1))]
-		with self.assertRaises(frappe.ValidationError):
-			download_template("Contact", "Numbers", json.dumps(rows), docname=self.contact)
+		download_template("Contact", "Numbers", data, "CSV", docname=self.contact)
+		self.assertEqual(list(csv.reader(io.StringIO(frappe.response["result"]))), rows)
+
+		download_template("Contact", "Numbers", data, docname=self.contact)
+		xlsx_rows = read_xlsx_file_from_attached_file(fcontent=frappe.response["filecontent"], read_only=True)
+		self.assertEqual(xlsx_rows, rows)
 
 	def parse(self, filename, content):
 		return parse_file("Contact", filename, as_dataurl(content), docname=self.contact)

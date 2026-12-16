@@ -3090,6 +3090,7 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 		Object.keys(this.workflow_action_items).forEach((key) => {
 			this.workflow_action_items[key].addClass("disabled");
 		});
+		const request = (this.workflow_action_request = {});
 		const checked_items = this.get_checked_items();
 		// the debounced call can land after a quick select-then-deselect
 		if (!checked_items.length) return;
@@ -3100,6 +3101,7 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 				doctype: this.doctype,
 			})
 			.then((actions) => {
+				if (this.workflow_action_request !== request) return;
 				Object.keys(this.workflow_action_items).forEach((key) => {
 					const $link = this.workflow_action_items[key];
 					const $item = $link?.closest("li");

@@ -36,7 +36,7 @@ from frappe.utils.xlsxutils import (
 
 SUPPORTED_EXTENSIONS = ("csv", "xlsx", "xls")
 
-MAX_TEMPLATE_ROWS = 10000
+MAX_XLSX_ROWS = 1_048_576
 
 MAX_IMPORT_ROWS = 5000
 
@@ -51,9 +51,11 @@ def download_template(
 	if not isinstance(rows, list):
 		frappe.throw(_("Invalid template data"), title=_("Download Failed"))
 
-	if len(rows) - 1 > MAX_TEMPLATE_ROWS:
+	if file_type == "Excel" and len(rows) > MAX_XLSX_ROWS:
 		frappe.throw(
-			_("Cannot download more than {0} rows.").format(MAX_TEMPLATE_ROWS),
+			_("Excel supports up to {0} rows including the header. Export as CSV instead.").format(
+				MAX_XLSX_ROWS
+			),
 			title=_("Download Failed"),
 		)
 

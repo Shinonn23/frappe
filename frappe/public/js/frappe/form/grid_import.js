@@ -2,7 +2,6 @@
 // MIT License. See license.txt
 
 const MAX_ROWS = 5000;
-const MAX_TEMPLATE_ROWS = 10000;
 const FILE_TYPES = [".csv", ".xlsx", ".xls"];
 const ID_FIELDNAME = "name";
 const INSERT = "Insert New Records";
@@ -891,18 +890,6 @@ export default class GridImport {
 
 	download_template({ file_type, export_records }, fieldnames = []) {
 		const rows = this.get_template_rows(export_records);
-		if (rows.length > MAX_TEMPLATE_ROWS) {
-			frappe.msgprint({
-				message: __(
-					"Cannot download more than {0} rows. Export a blank template instead.",
-					[MAX_TEMPLATE_ROWS]
-				),
-				title: __("Too Many Rows"),
-				indicator: "red",
-			});
-			return;
-		}
-
 		const docfields = this.get_docfields().filter((df) => fieldnames.includes(df.fieldname));
 		const data = [
 			docfields.map(template_header),
