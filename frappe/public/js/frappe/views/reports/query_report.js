@@ -189,6 +189,7 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 		this.hide_loading_screen();
 		this.$report_footer && this.$report_footer.remove();
 		this.toggle_report(false);
+		this.chart?.destroy();
 		for (const area of [this.$report, this.$chart, this.$summary, this.$report_message]) {
 			area.empty();
 		}
