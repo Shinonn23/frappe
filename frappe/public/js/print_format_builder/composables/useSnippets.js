@@ -22,11 +22,16 @@ export function useSnippets({ insert_section, insert_field, doc_type }) {
 	}
 
 	async function reload() {
-		const rows = await frappe.db.get_list(DOCTYPE, {
-			fields: ["name", "snippet_type", "document_type", "content"],
-			limit: 0,
-			order_by: "name asc",
-		});
+		const rows = await frappe.xcall(
+			"frappe.client.get_list",
+			{
+				doctype: DOCTYPE,
+				fields: ["name", "snippet_type", "document_type", "content"],
+				limit_page_length: 0,
+				order_by: "name asc",
+			},
+			"QUERY"
+		);
 		all_snippets.value = (rows || []).map(parse).filter(Boolean);
 	}
 

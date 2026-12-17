@@ -473,11 +473,13 @@ def remove_app(app_name, dry_run=False, yes=False, no_backup=False, force=False)
 		frappe.get_attr(fn)(app_name)
 
 	app_modules = get_app_owned_modules(app_name)
+	_delete_app_sidebars(app_name, app_modules, dry_run=dry_run)
 	drop_doctypes = _delete_modules(app_modules, dry_run=dry_run)
 	_delete_doctypes(drop_doctypes, dry_run=dry_run)
 	# Last, because a re-run after a failure finds the app's remaining doctypes through these rows
 	_delete_module_defs(app_modules, dry_run=dry_run)
 	release_custom_module_placements(app_name, dry_run=dry_run)
+	release_site_sidebars(app_name, dry_run=dry_run)
 
 	if not dry_run:
 		remove_from_installed_apps(app_name)
@@ -525,6 +527,28 @@ def _delete_modules(modules: list[str], dry_run: bool) -> list[str]:
 		_delete_linked_documents(module_name, doctype_link_field_map, dry_run=dry_run)
 
 	return drop_doctypes
+
+
+def _delete_app_sidebars(app_name: str, modules: list[str], dry_run: bool) -> None:
+	"""Delete the sidebars `app_name` ships and every layer (`Custom Sidebar`) on them.
+
+	A sidebar the app ships with no module names the app only in `app`, so the module sweep misses
+	it and the layers keyed to it. This runs before that sweep, so `Sidebar.on_trash` also drops
+	the dock rows naming each sidebar. The app's item types have a module and go with it.
+	"""
+	shipped = {"app": app_name, "module": ["is", "not set"], "standard": 1}
+	sidebars = frappe.get_all("Sidebar", filters=shipped, pluck="name")
+	if modules:
+		sidebars += frappe.get_all("Sidebar", filters={"module": ["in", modules]}, pluck="name")
+
+	for sidebar in sidebars:
+		print(f"* removing Sidebar '{sidebar}' and its layers...")
+		if dry_run:
+			continue
+
+		for layer in frappe.get_all("Custom Sidebar", filters={"sidebar": sidebar}, pluck="name"):
+			frappe.delete_doc("Custom Sidebar", layer, ignore_permissions=True, force=True)
+		frappe.delete_doc("Sidebar", sidebar, ignore_permissions=True, force=True)
 
 
 def _delete_module_defs(modules: list[str], dry_run: bool) -> None:
@@ -903,7 +927,9 @@ def rename_conflicting_custom_module(module: str, app: str) -> str | None:
 	# The collision is on the title, not the module. Two sidebars may share a module but cannot
 	# share a name, so a site sidebar titled "Leads" collides with an app's "Leads" whichever
 	# modules the two belong to.
-	if held := frappe.db.get_value("Sidebar", {"title": module}, "name"):
+	if frappe.db.table_exists("Sidebar") and (
+		held := frappe.db.get_value("Sidebar", {"title": module}, "name")
+	):
 		rename_doc(
 			doctype="Sidebar",
 			old=held,
@@ -973,6 +999,25 @@ def release_custom_module_placements(app_name: str, dry_run: bool = False) -> li
 	return modules
 
 
+def release_site_sidebars(app_name: str, dry_run: bool = False) -> list[str]:
+	"""Clear `app` on every site sidebar (not `standard`) with no module that named `app_name`,
+	and return them.
+
+	Such a sidebar is the site's own, so it stays with its layers, as a custom module does in
+	`release_custom_module_placements`. Left set, `app` would name an app the site no longer has.
+	"""
+	sidebars = frappe.get_all(
+		"Sidebar", filters={"app": app_name, "module": ["is", "not set"], "standard": 0}, pluck="name"
+	)
+
+	for sidebar in sidebars:
+		print(f"* releasing site Sidebar '{sidebar}' from '{app_name}'...")
+		if not dry_run:
+			frappe.db.set_value("Sidebar", sidebar, "app", None)
+
+	return sidebars
+
+
 def remove_missing_apps():
 	import importlib
 
@@ -1036,7 +1081,7 @@ def _guess_mariadb_version() -> tuple[int] | None:
 
 
 def extract_files(site_name, file_path):
-	import shutil
+	"""Extract a public/private files archive directly into the site directory."""
 	import subprocess
 
 	from frappe.utils import get_bench_relative_path
@@ -1047,24 +1092,22 @@ def extract_files(site_name, file_path):
 	frappe.init(site_name)
 	abs_site_path = os.path.abspath(frappe.get_site_path())
 
-	# Copy the files to the parent directory and extract
-	shutil.copy2(os.path.abspath(file_path), abs_site_path)
-
-	# Get the file name splitting the file path on
-	tar_name = os.path.split(file_path)[1]
-	tar_path = os.path.join(abs_site_path, tar_name)
+	if not file_path.endswith((".tar", ".tgz")):
+		# Fail loudly on unrecognized extensions. Previous behavior silently
+		# no-op'd — restore reported success with missing files.
+		frappe.destroy()
+		raise ValueError(
+			f"Unsupported archive format for {os.path.basename(file_path)}: expected .tar or .tgz"
+		)
 
 	try:
-		if file_path.endswith(".tar"):
-			subprocess.check_output(["tar", "xvf", tar_path, "--strip", "2"], cwd=abs_site_path)
-		elif file_path.endswith(".tgz"):
-			subprocess.check_output(["tar", "zxvf", tar_path, "--strip", "2"], cwd=abs_site_path)
-	except Exception:
-		raise
+		subprocess.run(
+			["tar", "xf", os.path.abspath(file_path), "--strip", "2"],
+			cwd=abs_site_path,
+			check=True,
+		)
 	finally:
 		frappe.destroy()
-
-	return tar_path
 
 
 def is_downgrade(sql_file_path, verbose=False):
@@ -1173,7 +1216,7 @@ def validate_database_sql(path: str, _raise: bool = True) -> None:
 				exc=frappe.ExecutableNotFound,
 			)
 		try:
-			frappe.utils.execute_in_shell(f"{executable} -m1 __Auth {path}", check_exit_code=True)
+			frappe.utils.execute_in_shell([executable, "-m1", "__Auth", path], check_exit_code=True)
 			return
 		except Exception:
 			error_message = "Table `__Auth` not found in file."

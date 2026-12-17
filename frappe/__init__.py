@@ -55,7 +55,7 @@ from .utils.jinja import (
 	render_template,
 )
 
-__version__ = "16.62.0"
+__version__ = "16.66.0"
 __title__ = "Frappe Framework"
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -435,13 +435,15 @@ def _in_request_or_test():
 	return getattr(local, "request", None) or in_test
 
 
-def whitelist(allow_guest=False, xss_safe=False, methods=None):
+def whitelist(allow_guest=False, xss_safe=False, methods=None, rate_limit=None):
 	"""
 	Decorator for whitelisting a function and making it accessible via HTTP.
 	Standard request will be `/api/method/[path.to.method]`
 
 	:param allow_guest: Allow non logged-in user to access this method.
 	:param methods: Allowed http method to access the method.
+	:param rate_limit: Pass `rate_limit=None` on a guest method that is deliberately not rate limited.
+						To rate limit a method, put `@frappe.rate_limiter.rate_limit` below this decorator.
 
 	Use as:
 
@@ -450,8 +452,21 @@ def whitelist(allow_guest=False, xss_safe=False, methods=None):
 	                pass
 	"""
 
+	if rate_limit is not None:
+		raise TypeError(
+			"Use the @rate_limit(...) decorator to rate limit a method; "
+			"rate_limit=None only marks a guest method as deliberately not rate limited."
+		)
+
 	if not methods:
-		methods = ["GET", "POST", "PUT", "DELETE"]
+		methods = ("GET", "POST", "PUT", "DELETE", "QUERY")
+	elif isinstance(methods, str):
+		methods = (methods,)
+	else:
+		methods = tuple(methods)
+
+	if "GET" in methods and "QUERY" not in methods:
+		methods = (*methods, "QUERY")
 
 	def innerfn(fn):
 		from frappe.utils.typing_validations import validate_argument_types
@@ -620,7 +635,7 @@ def has_permission(
 	Raise `frappe.PermissionError` if user isn't permitted and `throw` is truthy
 
 	:param doctype: DocType for which permission is to be check.
-	:param ptype: Permission type (`read`, `write`, `create`, `submit`, `cancel`, `amend`). Default: `read`.
+	:param ptype: Permission type from `frappe.permissions.std_rights` or a custom Permission Type of the DocType. Default: `read`.
 	:param doc: [optional] Checks User permissions for given doc.
 	:param user: [optional] Check for given user. Default: current user.
 	:param parent_doctype: Required when checking permission for a child DocType (unless doc is specified).
@@ -656,7 +671,7 @@ def has_website_permission(doc=None, ptype="read", user=None, verbose=False, doc
 	"""Raises `frappe.PermissionError` if not permitted.
 
 	:param doctype: DocType for which permission is to be check.
-	:param ptype: Permission type (`read`, `write`, `create`, `submit`, `cancel`, `amend`). Default: `read`.
+	:param ptype: Permission type from `frappe.permissions.std_rights`. Default: `read`.
 	:param doc: Checks User permissions for given doc.
 	:param user: [optional] Check for given user. Default: current user."""
 
@@ -983,7 +998,12 @@ def _load_app_hooks(app_name: str | None = None):
 
 		for key, value in inspect.getmembers(app_hooks, predicate=_is_valid_hook):
 			if not key.startswith("_"):
-				append_hook(hooks, key, value)
+				try:
+					append_hook(hooks, key, value)
+				except AttributeError as e:
+					raise TypeError(
+						f"Hook {key!r} in app {app!r} has a different type than the same hook in another app"
+					) from e
 	return hooks
 
 

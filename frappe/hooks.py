@@ -162,8 +162,6 @@ permission_query_conditions = {
 	"Custom Sidebar": "frappe.desk.doctype.custom_sidebar.custom_sidebar.get_permission_query_conditions",
 	"Dock": "frappe.desk.doctype.dock.dock.get_permission_query_conditions",
 	"Workspace": "frappe.desk.doctype.workspace.workspace.get_permission_query_conditions",
-	"Studio AI Session": "frappe.studio.permissions.session_query_conditions",
-	"Studio AI Message": "frappe.studio.permissions.message_query_conditions",
 	"Flow Session": "frappe.flow.permissions.session_query_conditions",
 	"Flow Run": "frappe.flow.permissions.session_query_conditions",
 	"Flow Agent Memory": "frappe.flow.permissions.memory_query_conditions",
@@ -196,8 +194,6 @@ has_permission = {
 	"Custom Sidebar": "frappe.desk.doctype.custom_sidebar.custom_sidebar.has_permission",
 	"Dock": "frappe.desk.doctype.dock.dock.has_permission",
 	"Workspace": "frappe.desk.doctype.workspace.workspace.has_permission",
-	"Studio AI Session": "frappe.studio.permissions.has_session_permission",
-	"Studio AI Message": "frappe.studio.permissions.has_message_permission",
 	"Flow Session": "frappe.flow.permissions.has_session_permission",
 	"Flow Run": "frappe.flow.permissions.has_session_permission",
 	"Flow Agent Memory": "frappe.flow.permissions.has_memory_permission",
@@ -323,6 +319,7 @@ scheduler_events = {
 	],
 	"hourly": [
 		"frappe.automation_engine.scheduler.process_date_based",
+		"frappe.integrations.frappe_providers.trial_feedback.retry_pending_feedback",
 	],
 	"hourly_long": [
 		"frappe.integrations.doctype.google_cloud_storage_settings.cloud_backup.backup_hourly",
