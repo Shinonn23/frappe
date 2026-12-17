@@ -13,6 +13,7 @@ from collections.abc import (
 	Container,
 	Generator,
 	Iterable,
+	Mapping,
 	MutableMapping,
 	MutableSequence,
 	Sequence,
@@ -86,7 +87,7 @@ def get_email_address(user=None):
 	if not user:
 		user = frappe.session.user
 
-	return frappe.db.get_value("User", user, "email")
+	return frappe.get_cached_value("User", user, "email")
 
 
 def get_user_display_id(user: str | None = None) -> str:
@@ -162,14 +163,15 @@ def get_formatted_email(user, mail=None):
 
 
 def get_mail_sender(user: str | None = None) -> str | None:
-	"""Return the From address for mail a user (by default, the session user) sends, as
-	`John Doe <johndoe@example.com>`.
+	"""Return the sender to pass to `frappe.sendmail` or `frappe.core.doctype.communication.email.make`
+	for mail a user (by default, the session user) sends: `John Doe <johndoe@example.com>`, or the ID for
+	Administrator and Guest, which both resolve themselves.
 
-	None for Administrator and Guest, so that the mail goes from the default outgoing email account.
+	Not an address to store: use `get_email_address` for that.
 	"""
 	user = user or frappe.session.user
 	if user in frappe.STANDARD_USERS:
-		return None
+		return user
 
 	return get_formatted_email(user) or None
 
@@ -414,6 +416,7 @@ def get_traceback(with_context: bool = False) -> str:
 @functools.lru_cache(maxsize=1)
 def _get_traceback_sanitizer():
 	import re
+	from urllib.parse import unquote_plus
 
 	from traceback_with_variables import Format
 
@@ -434,28 +437,69 @@ def _get_traceback_sanitizer():
 
 	name_pattern = re.compile("|".join(f"(?i:{re.escape(word)})" for word in blocklist))
 	exact_pattern = re.compile("|".join(f"(?i:^{re.escape(word)}$)" for word in exact_blocklist))
+	param_pattern = re.compile(r"(^|[?&#])([^=&?\s#]+)=([^&#\s]+)")
 
 	def is_sensitive_name(name) -> bool:
 		return isinstance(name, str) and bool(name_pattern.search(name) or exact_pattern.search(name))
 
-	def dict_printer(v: dict) -> str:
-		v = v.copy()
-		for k in list(v):
-			if is_sensitive_name(k):
-				v[k] = placeholder
+	def redact_param(match: re.Match[str]) -> str:
+		prefix, key, val = match.groups()
+		if is_sensitive_name(unquote_plus(key)):
+			return f"{prefix}{key}={placeholder}"
+		if "?" not in val:
+			return match.group(0)
 
-		return str(v)
+		parts = [f"{prefix}{key}="]
+		rest = val
+		while "?" in rest:
+			base, rest = rest.split("?", 1)
+			parts.append(f"{base}?")
+			if "=" not in rest:
+				break
+			nested_key, nested_val = rest.split("=", 1)
+			if "?" in nested_key:
+				continue
+			if nested_val and is_sensitive_name(unquote_plus(nested_key)):
+				parts.append(f"{nested_key}={placeholder}")
+				return "".join(parts)
+			parts.append(f"{nested_key}=")
+			rest = nested_val
+		parts.append(rest)
+		return "".join(parts)
+
+	def redact_string(value: str) -> str:
+		return param_pattern.sub(redact_param, value)
+
+	def redact_mapping(mapping: Mapping, parents: frozenset[int] = frozenset()) -> dict:
+		parents = parents | {id(mapping)}
+		redacted = {}
+		for key, value in mapping.items():
+			if is_sensitive_name(key) or id(value) in parents:
+				redacted[key] = placeholder
+			elif isinstance(value, Mapping):
+				redacted[key] = redact_mapping(value, parents)
+			elif isinstance(value, str):
+				redacted[key] = redact_string(value)
+			else:
+				redacted[key] = value
+
+		return redacted
 
 	# Adapted from https://github.com/andy-landy/traceback_with_variables/blob/master/examples/format_customized.py
 	# Reused under MIT license: https://github.com/andy-landy/traceback_with_variables/blob/master/LICENSE
 
 	return Format(
+		objects_details=0,
 		custom_var_printers=[
-			# redact variables
 			(lambda name, *a, **kw: is_sensitive_name(name), lambda *a, **kw: placeholder),
-			# redact dictionary keys
-			(["_secret", dict, lambda *a, **kw: False], dict_printer),
-			(["_secret", frappe._dict, lambda *a, **kw: False], dict_printer),
+			(
+				lambda _name, type_, *a, **kw: issubclass(type_, Mapping),
+				lambda value: str(redact_mapping(value)),
+			),
+			(
+				lambda _name, type_, *a, **kw: issubclass(type_, str),
+				lambda value: repr(redact_string(value)),
+			),
 		],
 	)
 
@@ -663,7 +707,7 @@ def get_disk_usage():
 	files_path = get_files_path()
 	if not os.path.exists(files_path):
 		return 0
-	_err, out = execute_in_shell(f"du -hsm {files_path}")
+	_err, out = execute_in_shell(["du", "-hsm", files_path])
 	return cint(out.split("\n")[-2].split("\t")[0])
 
 
@@ -1083,13 +1127,13 @@ def get_bench_relative_path(file_path):
 	else:
 		base_path = "."
 
-	file_path = os.path.join(base_path, file_path)
+	full_path = os.path.join(base_path, file_path)
 
-	if not os.path.exists(file_path):
-		print(f"Invalid path {file_path[3:]}")
+	if not os.path.exists(full_path):
+		print(f"Invalid path {file_path}")
 		sys.exit(1)
 
-	return os.path.abspath(file_path)
+	return os.path.abspath(full_path)
 
 
 def groupby_metric(iterable: dict[str, list], key: str):

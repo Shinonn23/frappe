@@ -11,6 +11,7 @@ from frappe.utils.data import escape_html
 # `bool(BeautifulSoup(html, "html.parser").find())`, which treats comments, `<3`
 # and unmatched end tags as text rather than tags — see `test_html_utils.py`.
 HTML_TAG_PATTERN = re.compile(r"<[a-zA-Z][^>]*>")
+UNFINISHED_TAG_START_PATTERN = re.compile(r"<(?=[a-zA-Z])")
 
 EMOJI_PATTERN = re.compile(
 	"(\ud83d[\ude00-\ude4f])|"
@@ -139,6 +140,14 @@ def has_html_tags(html: str) -> bool:
 	return bool(HTML_TAG_PATTERN.search(html))
 
 
+def escape_unfinished_tags(text: str) -> str:
+	"""Escape the `<` of every start tag in `text`, which must have no complete tag.
+
+	A browser closes such a tag at the next `>` of the page it is placed in.
+	"""
+	return UNFINISHED_TAG_START_PATTERN.sub("&lt;", text)
+
+
 def clean_script_and_style(html):
 	"""
 	Remove script and style tags.
@@ -199,6 +208,23 @@ def sanitize_html(html, linkify=False, always_sanitize=False, disallowed_tags=No
 	)
 
 	return escaped_html
+
+
+def sanitize_svg(svg: str) -> str:
+	"""Sanitize standalone SVG markup for safe inline rendering (e.g. custom icons).
+
+	Stricter than sanitize_html: only SVG elements and attributes survive, so
+	scripts, event handlers, foreignObject and plain HTML are all stripped.
+	"""
+	if not isinstance(svg, str):
+		return svg
+
+	return nh3.clean(
+		svg,
+		tags=svg_elements,
+		attributes={"*": svg_attributes},
+		strip_comments=True,
+	)
 
 
 def is_json(text):
