@@ -69,6 +69,8 @@ def get_context(context) -> PrintContext:
 			raise frappe.DoesNotExistError(doctype="DocType")
 		doc = frappe.get_lazy_doc(doctype, frappe.form_dict.name)
 
+	set_link_titles(doc)
+
 	settings = frappe.parse_json(frappe.form_dict.settings)
 
 	letterhead = frappe.form_dict.letterhead or None

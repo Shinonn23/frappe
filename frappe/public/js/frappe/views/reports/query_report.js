@@ -189,6 +189,7 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 		this.hide_loading_screen();
 		this.$report_footer && this.$report_footer.remove();
 		this.toggle_report(false);
+		this.chart?.destroy();
 		for (const area of [this.$report, this.$chart, this.$summary, this.$report_message]) {
 			area.empty();
 		}
@@ -548,6 +549,7 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 					.call({
 						method: "frappe.desk.query_report.get_script",
 						args: { report_name: this.report_name },
+						type: "GET",
 					})
 					.then((response) => {
 						const settings = response.message;
@@ -1101,7 +1103,8 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 				{
 					filters: this.get_filter_values(),
 					report_name: this.report_name,
-				}
+				},
+				"QUERY"
 			)
 			.then((reports) => {
 				this.queued_prepared_reports = reports;
@@ -2342,8 +2345,8 @@ frappe.views.QueryReport = class QueryReport extends frappe.views.BaseList {
 				label: __("User Permissions"),
 				action: () =>
 					frappe.set_route("List", "User Permission", {
-						doctype: "Report",
-						name: this.report_name,
+						allow: "Report",
+						for_value: this.report_name,
 					}),
 				condition: () => frappe.user.has_role("System Manager"),
 				standard: true,

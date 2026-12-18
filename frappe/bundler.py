@@ -14,7 +14,6 @@ import click
 from semantic_version import Version
 
 import frappe
-import frappe.commands
 
 timestamps = {}
 app_paths = None
@@ -233,6 +232,8 @@ def bundle(
 	esbuild_target=None,
 ):
 	"""concat / minify js files"""
+	import frappe.commands
+
 	setup()
 	make_asset_dirs(hard_link=hard_link)
 
@@ -269,6 +270,8 @@ def bundle(
 
 def watch(apps=None):
 	"""watch and rebuild if necessary"""
+	import frappe.commands
+
 	setup()
 
 	command = "yarn run watch"
@@ -323,6 +326,8 @@ def build_framework_islands(production: bool = False):
 	Raises on failure, so `bench build` fails: unlike a page island, desk draws
 	these without anyone opting in.
 	"""
+	import frappe.commands
+
 	frappe_app_path = frappe.get_app_source_path("frappe")
 	command = island_build_command("build-framework.js", production=production)
 
@@ -341,6 +346,8 @@ def build_page_islands(built_apps: list[str] | None = None):
 	what it compiles. A failure is reported and does not stop `bench build`: a
 	page island is additive, and an unbuilt one already says so on its own page.
 	"""
+	import frappe.commands
+
 	# The same reading `bench build` uses to pick its own mode.
 	development = frappe.local.conf.developer_mode or frappe._dev_server
 	command = island_build_command("build-pages.js", production=not development)
@@ -361,8 +368,7 @@ def watch_studio_editor():
 	the preview renderer loads from this server. The editor itself is then served by
 	vite on its own port; `/studio` keeps serving the last build.
 	"""
-	# The same reading `bench build` uses to pick its own mode.
-	if not (frappe.local.conf.developer_mode or frappe._dev_server):
+	if not is_developer_mode_enabled_on_any_site(frappe.local.sites_path):
 		return None
 
 	studio_path = frappe.get_app_source_path("frappe", "studio", "frontend")
@@ -380,6 +386,16 @@ def watch_studio_editor():
 	except OSError as e:
 		click.secho(f"Could not watch the studio editor: {e}", fg="yellow")
 		return None
+
+
+def is_developer_mode_enabled_on_any_site(sites_path: str) -> bool:
+	"""`bench watch` runs without a site, so `frappe.conf` holds only the common config."""
+	from frappe.config import get_site_config
+
+	return any(
+		get_site_config(sites_path, os.path.join(sites_path, site)).developer_mode
+		for site in frappe.utils.get_sites(sites_path)
+	)
 
 
 def watch_islands(script: str):
