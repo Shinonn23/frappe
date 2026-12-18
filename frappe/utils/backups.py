@@ -5,6 +5,7 @@ import contextlib
 # imports - standard imports
 import gzip
 import os
+import shlex
 import sqlite3
 import sys
 import tempfile
@@ -269,8 +270,8 @@ class BackupGenerator:
 				cmd_string = "gpg --yes --passphrase {passphrase} --pinentry-mode loopback -c {filelocation}"
 				try:
 					command = cmd_string.format(
-						passphrase=get_or_generate_backup_encryption_key(),
-						filelocation=path,
+						passphrase=shlex.quote(get_or_generate_backup_encryption_key()),
+						filelocation=shlex.quote(path),
 					)
 
 					frappe.utils.execute_in_shell(command)
@@ -385,7 +386,7 @@ class BackupGenerator:
 
 			try:
 				frappe.utils.execute_in_shell(
-					cmd_string.format(backup_path, files_path),
+					cmd_string.format(shlex.quote(backup_path), shlex.quote(files_path)),
 					verbose=self.verbose,
 					low_priority=True,
 					check_exit_code=True,
@@ -461,8 +462,6 @@ class BackupGenerator:
 			frappe.throw(_("A MariaDB-compatible backup can only be taken of a SQLite or MariaDB site."))
 		if self.for_mariadb:
 			click.echo("Site already uses MariaDB; ignoring --for-mariadb.")
-
-		import shlex
 
 		gzip_exc: str = which("gzip")
 		if not gzip_exc:
@@ -762,9 +761,9 @@ def decrypt_backup(file_path: str, passphrase: str):
 
 		cmd_string = "gpg --yes --passphrase {passphrase} --pinentry-mode loopback -o {decrypted_file} -d {file_location}"
 		command = cmd_string.format(
-			passphrase=passphrase,
-			file_location=file_path_with_ext,
-			decrypted_file=file_path,
+			passphrase=shlex.quote(passphrase),
+			file_location=shlex.quote(file_path_with_ext),
+			decrypted_file=shlex.quote(file_path),
 		)
 	frappe.utils.execute_in_shell(command)
 	try:

@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import quopri
+import smtplib
 import traceback
 from contextlib import suppress
 from email.parser import Parser
 from email.policy import SMTP
+from email.utils import formatdate
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -258,6 +260,7 @@ class EmailQueue(Document):
 				return mail_options, rcpt_options
 
 			last_message = None
+			refused = None
 
 			for recipient in self.recipients:
 				if recipient.is_mail_sent():
@@ -281,15 +284,22 @@ class EmailQueue(Document):
 						msg_bytes = validate_and_prepare_message(message)
 						mail_options, rcpt_options = get_smtp_options()
 
-						ctx.smtp_server.session.sendmail(
-							from_addr=self.sender,
-							to_addrs=recipient.recipient,
-							msg=msg_bytes,
-							mail_options=mail_options,
-							rcpt_options=rcpt_options,
-						)
+						try:
+							ctx.smtp_server.session.sendmail(
+								from_addr=self.sender,
+								to_addrs=recipient.recipient,
+								msg=msg_bytes,
+								mail_options=mail_options,
+								rcpt_options=rcpt_options,
+							)
+						except smtplib.SMTPRecipientsRefused as e:
+							refused = e
+							continue
 
 				ctx.update_recipient_status_to_sent(recipient)
+
+			if refused:
+				raise refused
 
 			if frappe.in_test and not frappe.flags.testing_email:
 				frappe.flags.sent_mail = last_message
@@ -507,6 +517,9 @@ class SendMailContext:
 
 		if self.is_only_reply_to_address(message_obj, recipient_email):
 			del message_obj["Reply-To"]
+
+		if message_obj["Date"]:
+			message_obj.replace_header("Date", formatdate())
 
 		for attachment in self.attachments:
 			add_attachment(**attachment, parent=message_obj)
@@ -790,7 +803,7 @@ class QueueBuilder:
 
 	@property
 	def sender(self):
-		if not self._sender or self._sender == "Administrator":
+		if not self._sender or self._sender in frappe.STANDARD_USERS:
 			email_account = self.get_outgoing_email_account()
 			return email_account.default_sender
 		return self._sender
@@ -849,7 +862,7 @@ class QueueBuilder:
 		if self._unsubscribed_user_emails is not None:
 			return self._unsubscribed_user_emails
 
-		all_ids = list(set(self.recipients + self.cc + self.bcc))
+		all_ids = list({extract_email_id(email) for email in self.recipients + self.cc + self.bcc})
 
 		EmailUnsubscribe = DocType("Email Unsubscribe")
 
@@ -872,20 +885,26 @@ class QueueBuilder:
 		else:
 			unsubscribed = None
 
-		self._unsubscribed_user_emails = unsubscribed or []
+		# `.invalid` is reserved and never delivers
+		self._unsubscribed_user_emails = [
+			*(unsubscribed or []),
+			*(email for email in all_ids if email.lower().endswith(".invalid")),
+		]
 		return self._unsubscribed_user_emails
 
 	def final_recipients(self):
 		unsubscribed_emails = self.get_unsubscribed_user_emails()
-		return [mail_id for mail_id in self.recipients if mail_id not in unsubscribed_emails]
+		return [
+			mail_id for mail_id in self.recipients if extract_email_id(mail_id) not in unsubscribed_emails
+		]
 
 	def final_cc(self):
 		unsubscribed_emails = self.get_unsubscribed_user_emails()
-		return [mail_id for mail_id in self.cc if mail_id not in unsubscribed_emails]
+		return [mail_id for mail_id in self.cc if extract_email_id(mail_id) not in unsubscribed_emails]
 
 	def final_bcc(self):
 		unsubscribed_emails = self.get_unsubscribed_user_emails()
-		return [mail_id for mail_id in self.bcc if mail_id not in unsubscribed_emails]
+		return [mail_id for mail_id in self.bcc if extract_email_id(mail_id) not in unsubscribed_emails]
 
 	def get_attachments(self):
 		attachments = []
@@ -993,6 +1012,7 @@ class QueueBuilder:
 					),
 					now=frappe.in_test or send_now,
 					queue="long",
+					enqueue_after_commit=not (frappe.in_test or send_now),
 				)
 
 	def send_emails(self, queue_data, final_recipients):

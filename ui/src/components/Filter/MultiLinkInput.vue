@@ -13,6 +13,7 @@
 	<MultiSelect
 		:modelValue="selected"
 		:options="options"
+		:filterable="!isName"
 		:loading="resource.loading && !resource.data"
 		:placeholder="placeholder ?? `Search ${(field.options ?? '').toLowerCase()}`"
 		variant="subtle"
@@ -24,24 +25,24 @@
 </template>
 
 <script setup lang="ts">
-import { toLinkOption } from "../Link/linkOption";
+import { toIdOption, toLinkOption } from "../Link/linkOption";
 import { computed, ref, watch } from "vue";
 import { MultiSelect, createResource, frappeRequest, debounce } from "frappe-ui";
 import type { FilterField } from "./types";
+import type { LinkOption } from "../Link/types";
 
 const props = defineProps<{
 	field: FilterField;
 	modelValue: string[];
 	placeholder?: string;
+	/** Listed first; they are values, not records. */
+	extraOptions?: LinkOption[];
 }>();
 
 const emit = defineEmits<{ "update:modelValue": [value: string[]] }>();
 
-interface LinkOption {
-	label: string;
-	value: string;
-	description?: string;
-}
+// `name` stores IDs; server search still matches titles, so client filter is off.
+const isName = computed(() => props.field.fieldname === "name");
 
 const selected = computed<string[]>(() =>
 	Array.isArray(props.modelValue) ? props.modelValue : []
@@ -57,7 +58,7 @@ const resource = createResource({
 	method: "POST",
 	resourceFetcher: frappeRequest,
 	transform: (data: { value: string; label?: string; description?: string }[]): LinkOption[] =>
-		data.map(toLinkOption),
+		data.map(isName.value ? toIdOption : toLinkOption),
 });
 
 watch(
@@ -69,6 +70,7 @@ watch(
 
 const options = computed<LinkOption[]>(() => {
 	const byId = new Map<string, LinkOption>();
+	for (const o of props.extraOptions ?? []) byId.set(o.value, o);
 	for (const o of (resource.data as LinkOption[]) ?? []) byId.set(o.value, o);
 	// Merge selected-but-absent values so their chips stay resolvable.
 	for (const v of selected.value) {

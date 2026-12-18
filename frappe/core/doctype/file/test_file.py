@@ -829,6 +829,13 @@ class TestFile(IntegrationTestCase):
 		finally:
 			frappe.set_user("Administrator")
 
+	def test_unique_url(self):
+		file = frappe.get_doc(doctype="File", name="abc123", file_url="/private/files/a#b?.txt", is_private=1)
+		self.assertEqual(file.unique_url, "/private/files/a%23b%3F.txt?fid=abc123")
+
+		file.file_url = "/api/method/app.get_file?key=private/a.txt"
+		self.assertEqual(file.unique_url, file.file_url)
+
 	def test_zip_files_adds_a_repeated_file_once(self):
 		from frappe.core.doctype.file.file import File
 
@@ -1210,6 +1217,46 @@ class TestAttachment(IntegrationTestCase):
 			file.save()
 
 
+class TestTextEditorRowImages(IntegrationTestCase):
+	"""A new record's row image, as the kit's Text Editor sends it before the first save."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		from frappe.core.doctype.doctype.test_doctype import new_doctype
+
+		cls.child = new_doctype(
+			istable=1, fields=[{"fieldname": "notes", "fieldtype": "Text Editor", "label": "Notes"}]
+		).insert()
+		cls.parent = new_doctype(
+			fields=[{"fieldname": "rows", "fieldtype": "Table", "options": cls.child.name, "label": "Rows"}]
+		).insert()
+
+	@classmethod
+	def tearDownClass(cls):
+		frappe.db.rollback()
+		frappe.delete_doc_if_exists("DocType", cls.parent.name)
+		frappe.delete_doc_if_exists("DocType", cls.child.name)
+		# The tables drop with DDL, but the DocType rows stay uncommitted and would come back.
+		frappe.db.commit()  # nosemgrep
+
+	def test_row_image_becomes_a_file_on_the_parent(self):
+		doc = frappe.get_doc(
+			doctype=self.parent.name,
+			rows=[
+				{
+					"notes": '<p><img src="data:image/png;filename=my-shot-1.png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="></p>'
+				}
+			],
+		).insert()
+
+		file = frappe.get_doc("File", {"attached_to_doctype": self.parent.name, "attached_to_name": doc.name})
+		self.assertEqual(file.file_name, "my-shot-1.png")
+		self.assertTrue(file.file_url.startswith("/private/files/"))
+		self.assertIn(f'<img src="{file.unique_url}"', doc.rows[0].notes)
+		self.assertNotIn("data:", doc.rows[0].notes)
+
+
 class TestCopyAttachmentsFromAmendedFrom(IntegrationTestCase):
 	"""Test that attached_to_field and folder are copied when amending a document."""
 
@@ -1395,6 +1442,32 @@ class TestAttachmentsAccess(IntegrationTestCase):
 			is_private=1,
 		)
 		self.assertRaises(frappe.PermissionError, attacker.insert)
+
+	def test_site_url_and_update_cannot_bypass_private_file_access(self):
+		frappe.set_user("test@example.com")
+		victim = frappe.get_doc(
+			doctype="File", file_name="site_url_private.txt", content="site-url-bypass-bytes", is_private=1
+		).insert()
+		name = victim.file_url.rsplit("/", 1)[1]
+
+		frappe.set_user("test4@example.com")
+		own = frappe.get_doc(
+			doctype="File", file_name="site_url_own.txt", content="site-url-own-bytes", is_private=1
+		).insert()
+		site_url = frappe.utils.get_url()
+
+		for url in (
+			f"{site_url}/private/files/{name}",
+			f"{site_url}/private/files/./{name}",
+			f"/private/files/./{name}",
+			f"/private/files/%2e/{name}",
+		):
+			attacker = frappe.get_doc(doctype="File", file_url=url, file_name=name, is_private=1)
+			self.assertRaises(frappe.PermissionError, attacker.insert)
+
+			own.reload()
+			own.file_url = url
+			self.assertRaises(frappe.PermissionError, own.save)
 
 	def test_file_url_is_normalised_on_insert(self):
 		frappe.set_user("Administrator")
